@@ -222,6 +222,65 @@ mod tests {
         }
     }
 
+    // The release signer refuses a manifest whose binary hash is not the
+    // reproducibility-gate hash (the build job that writes the manifest
+    // runs workspace code, so the manifest is not trusted input).
+    #[test]
+    fn require_artifact_sha256_accepts_the_gate_hash() {
+        let m = sample();
+        m.require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .expect("matching hash");
+        m.require_artifact_sha256("bin/citrate-agent", &format!("0x{}", "A".repeat(64)))
+            .expect("0x prefix and upper case are the same hash");
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_different_hash() {
+        let err = sample()
+            .require_artifact_sha256("bin/citrate-agent", &"0".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::ArtifactHashMismatch { ref path, .. } if path == "bin/citrate-agent"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_missing_entry() {
+        let mut m = sample();
+        m.artifacts.retain(|a| a.path != "bin/citrate-agent");
+        let err = m
+            .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, ReleaseError::ArtifactMissing { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_duplicated_path() {
+        // A second entry for the same path could be the one a verifier
+        // reads; the gate hash must bind the only entry.
+        let mut m = sample();
+        m.artifacts.push(ArtifactEntry {
+            kind: ArtifactKind::Daemon,
+            path: "bin/citrate-agent".into(),
+            sha256: format!("0x{}", "e".repeat(64)),
+        });
+        let err = m
+            .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, ReleaseError::DuplicateArtifact { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_malformed_expected_hash() {
+        for bad in ["", "zz", &"a".repeat(63)] {
+            let err = sample()
+                .require_artifact_sha256("bin/citrate-agent", bad)
+                .unwrap_err();
+            assert!(matches!(err, ReleaseError::HexDecode { .. }), "{bad:?}: {err:?}");
+        }
+    }
+
     #[test]
     fn manifest_round_trips_via_toml() {
         let m = sample();
