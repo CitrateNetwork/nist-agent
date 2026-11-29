@@ -161,6 +161,7 @@ mod tests {
             description: format!("desc for {name}"),
             risk_level: risk.into(),
             args_pretty: "{\n  \"x\": 1\n}".into(),
+            prior_unknown: None,
         }
     }
 
