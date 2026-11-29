@@ -454,6 +454,16 @@ fn unwrap_gate_path_and_include_fail_closed() {
         ),
         ("missing-mod-file", "pub mod gone;\n", 1),
         (
+            "macro-body-mod",
+            "macro_rules! decl {\n    () => {\n        pub mod h;\n    };\n}\n",
+            3,
+        ),
+        (
+            "macro-body-path",
+            "macro_rules! decl {\n    () => {\n        #[path = \"h.rs\"]\n        pub mod h;\n    };\n}\n",
+            3,
+        ),
+        (
             "include-by-name",
             "macro_rules! call {\n    ($m:ident, $a:literal) => {\n        $m!($a);\n    };\n}\npub mod h {\n    call!(include, \"../tests/h.rs\");\n}\n",
             7,
@@ -472,6 +482,8 @@ fn unwrap_gate_path_and_include_fail_closed() {
     for (tag, lib, line) in unresolved {
         let root = unwrap_gate_fixture(tag, lib);
         write_fixture_file(&root, "crates/demo/tests/h.rs", h);
+        // A clean decoy where a definition-site guess would look.
+        write_fixture_file(&root, "crates/demo/src/h.rs", "pub fn d() {}\n");
         let (code, log) = run_unwrap_gate(&root);
         assert_eq!(
             code, 1,
@@ -598,6 +610,70 @@ fn unwrap_gate_module_resolution_is_order_independent() {
 }
 
 #[test]
+fn unwrap_gate_follows_a_long_include_chain() {
+    // Each include! link needs another resolution round; the gate must
+    // reach the end (or fail closed), never stop silently.
+    let root = unwrap_gate_fixture("chain", "#[path = \"../tests/root.rs\"]\npub mod r;\n");
+    let links = 80;
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/root.rs",
+        &format!("include!(\"../inc/i{:03}.rs\");\n", links - 1),
+    );
+    for k in 1..links {
+        write_fixture_file(
+            &root,
+            &format!("crates/demo/inc/i{k:03}.rs"),
+            &format!("include!(\"i{:03}.rs\");\n", k - 1),
+        );
+        write_fixture_file(
+            &root,
+            &format!("crates/demo/inc/i{k:03}/h.rs"),
+            "// decoy\n",
+        );
+    }
+    write_fixture_file(&root, "crates/demo/inc/i000.rs", "pub mod h;\n");
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/h.rs",
+        "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "the end of the chain must be reached; got {code}: {log}"
+    );
+    assert!(
+        log.contains("crates/demo/tests/h.rs:2:") || log.contains("did not converge"),
+        "{log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[cfg(unix)]
+#[test]
+fn unwrap_gate_does_not_read_a_symlinked_manifest() {
+    let root = unwrap_gate_fixture("toml-link", "pub fn one() -> u32 {\n    1\n}\n");
+    let outside = root.with_extension("outside.toml");
+    fs::write(&outside, "[lib]\npath = \"/etc/hostname.rs\"\n").expect("write outside toml");
+    std::os::unix::fs::symlink(&outside, root.join("crates/demo/Cargo.toml")).expect("link");
+    for args in [&[][..], &["--files", "crates/demo/src/lib.rs"][..]] {
+        let (code, log) = run_unwrap_gate_with(&root, args);
+        assert_eq!(
+            code, 1,
+            "a symlinked manifest must fail closed ({args:?}); got {code}: {log}"
+        );
+        assert!(
+            log.contains("crates/demo/Cargo.toml:0: symlink"),
+            "{args:?}: {log}"
+        );
+        assert!(!log.contains("hostname"), "{args:?}: {log}");
+    }
+    fs::remove_dir_all(&root).expect("clean fixture");
+    fs::remove_file(&outside).expect("clean outside toml");
+}
+
+#[test]
 fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     // Cargo targets can live outside src/ under test-looking names; the
     // target file and the modules it declares are production code.
@@ -605,7 +681,8 @@ fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     write_fixture_file(
         &root,
         "crates/demo/Cargo.toml",
-        "lib = { path = \"lib.rs\" }\nbin = [{ name = \"other\", path = \"tests/other.rs\" }]\n\n[package]\nname = \"demo\"\n\n[[bin]]  # the tool\nname = \"tool\"\npath = \"tests/tool.rs\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+        // `t\\u006fol` decodes to `tool` only through a real TOML parser.
+        "lib = { path = \"lib.rs\" }\n\n[package]\nname = \"demo\"\n\n[[bin]]  # the tool\nname = \"tool\"\npath = \"tests/t\\u006fol.rs\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
     );
     write_fixture_file(&root, "crates/demo/lib.rs", "pub mod helper_test;\n");
     write_fixture_file(
@@ -620,7 +697,12 @@ fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     );
     write_fixture_file(
         &root,
-        "crates/demo/tests/other.rs",
+        "crates/demo2/Cargo.toml",
+        "bin = [{ name = \"other\", path = \"tests/other.rs\" }]\n\n[package]\nname = \"demo2\"\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo2/tests/other.rs",
         "fn main() {\n    let o: Option<u8> = None;\n    o.unwrap();\n}\n",
     );
     let (code, log) = run_unwrap_gate(&root);
@@ -629,7 +711,7 @@ fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
         "cargo target roots must be scanned; got {code}: {log}"
     );
     for rel in [
-        "crates/demo/tests/other.rs:3:",
+        "crates/demo2/tests/other.rs:3:",
         "crates/demo/helper_test.rs:2:",
         "crates/demo/tests/tool.rs:3:",
     ] {
@@ -855,12 +937,8 @@ fn key_and_token_material_stays_on_the_zeroize_path() {
 
     let evm = read_repo_file("crates/nist-agent-chain/src/evm_generic.rs");
     assert!(
-        code_contains(&evm, "zeroize::Zeroizing::new(hex::decode(stripped)"),
-        "decoded secp256k1 key bytes must be held in a Zeroizing buffer (in code)"
-    );
-    assert!(
-        code_contains(&evm, "zeroize::Zeroizing::new([0u8; 32])"),
-        "the fixed-size key copy must be a Zeroizing buffer (in code)"
+        evm_key_path_is_zeroizing(&evm),
+        "GenericEvmChainClient::new must decode the key into Zeroizing buffers and sign from them"
     );
 
     let pairing = read_repo_file("crates/nist-agent-mobile-pairing/src/pairing.rs");
@@ -1028,6 +1106,56 @@ fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
             .next_back()
             .map_or(true, |c| matches!(c, ';' | '{' | '}'))
     })
+}
+
+/// In the executable body of `impl GenericEvmChainClient { pub fn new(..) }`
+/// the decoded key bytes and the fixed-size copy are `Zeroizing`
+/// buffers, and the signing key is built from that copy.
+fn evm_key_path_is_zeroizing(src: &str) -> bool {
+    let code = code_only(src);
+    let Some(impl_at) = code.find("impl GenericEvmChainClient {") else {
+        return false;
+    };
+    let Some((impl_open, impl_close)) = block_at(&code, impl_at) else {
+        return false;
+    };
+    let Some(fn_at) = code[impl_open..impl_close].find("pub fn new(") else {
+        return false;
+    };
+    let Some((open, close)) = block_at(&code, impl_open + fn_at) else {
+        return false;
+    };
+    let body = squash(&code[open..close]);
+    [
+        "letbytes=zeroize::Zeroizing::new(hex::decode(stripped).ok()?);",
+        "letmutarr=zeroize::Zeroizing::new([0u8;32]);",
+        "arr.copy_from_slice(&bytes);",
+        "SigningKey::from_bytes((&*arr).into())",
+    ]
+    .iter()
+    .all(|stmt| body.contains(stmt))
+}
+
+#[test]
+fn evm_key_check_requires_the_buffers_in_new() {
+    let good = "impl GenericEvmChainClient {\n    pub fn new(hex_key: &str) -> Option<Self> {\n        let stripped = hex_key;\n        let bytes = zeroize::Zeroizing::new(hex::decode(stripped).ok()?);\n        let mut arr = zeroize::Zeroizing::new([0u8; 32]);\n        arr.copy_from_slice(&bytes);\n        let k = SigningKey::from_bytes((&*arr).into()).ok()?;\n        None\n    }\n}\n";
+    assert!(evm_key_path_is_zeroizing(good));
+    let plain = good
+        .replace(
+            "zeroize::Zeroizing::new(hex::decode(stripped).ok()?)",
+            "hex::decode(stripped).ok()?",
+        )
+        .replace("zeroize::Zeroizing::new([0u8; 32])", "[0u8; 32]");
+    let elsewhere = format!(
+        "{plain}\nfn unrelated() {{\n    let bytes = zeroize::Zeroizing::new(hex::decode(stripped).ok()?);\n    let mut arr = zeroize::Zeroizing::new([0u8; 32]);\n}}\n"
+    );
+    assert!(!evm_key_path_is_zeroizing(&plain));
+    assert!(!evm_key_path_is_zeroizing(&elsewhere));
+    let commented = good.replace(
+        "        let mut arr = zeroize::Zeroizing::new([0u8; 32]);",
+        "        // let mut arr = zeroize::Zeroizing::new([0u8; 32]);\n        let mut arr = [0u8; 32];",
+    );
+    assert!(!evm_key_path_is_zeroizing(&commented));
 }
 
 #[test]
