@@ -438,10 +438,31 @@ fn deny_ignores(text: &str) -> Vec<(String, Option<i64>)> {
         .collect()
 }
 
+/// The value part of a TOML line: everything before a `#` that starts a
+/// comment outside a basic (`"`) or literal (`'`) string.
+fn toml_value_part(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
+}
+
 /// Effective `[advisories] ignore` ids of .cargo/audit.toml (read from the
 /// parsed TOML, so any quoting or layout counts), each with the expiry
-/// written in the same-line comment of the one line that holds it. An id
-/// whose line also holds another id cannot carry a window unambiguously.
+/// written in the comment of the one line whose value part holds it.
+/// Panics when an id that carries an EXPIRES anywhere cannot be tied to
+/// exactly one entry line holding only that entry, so a window cannot be
+/// dropped by layout.
 fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
     let doc: toml::Value = toml::from_str(text).expect(".cargo/audit.toml parses");
     let ids: Vec<String> = doc
@@ -461,16 +482,21 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
     ids.iter()
         .map(|id| {
             let quoted = [format!("\"{id}\""), format!("'{id}'")];
-            let lines: Vec<&str> = text
+            let holds = |l: &str| {
+                quoted
+                    .iter()
+                    .any(|q| toml_value_part(l).contains(q.as_str()))
+            };
+            let lines: Vec<&str> = text.lines().filter(|l| holds(l)).collect();
+            let comment_of = |l: &'_ str| -> String { l[toml_value_part(l).len()..].to_string() };
+            let mentions_expiry = text
                 .lines()
-                .filter(|l| !l.trim_start().starts_with('#'))
-                .filter(|l| quoted.iter().any(|q| l.contains(q.as_str())))
-                .collect();
+                .any(|l| l.contains("EXPIRES ") && l.contains(id.as_str()));
             let until = match lines.as_slice() {
                 [line] => {
-                    let entries =
-                        line.matches("\"RUSTSEC-").count() + line.matches("'RUSTSEC-").count();
-                    let until = line.find('#').and_then(|h| expiry_in(&line[h..], id));
+                    let value = toml_value_part(line);
+                    let entries = value.matches("RUSTSEC-").count();
+                    let until = expiry_in(&comment_of(line), id);
                     assert!(
                         until.is_none() || entries == 1,
                         "{id}: an EXPIRES must sit on a line holding only its own entry: {line}"
@@ -479,6 +505,10 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
                 }
                 _ => None,
             };
+            assert!(
+                until.is_some() || !mentions_expiry || lines.len() == 1,
+                "{id}: its EXPIRES cannot be tied to exactly one entry line"
+            );
             (id.clone(), until)
         })
         .collect()
@@ -588,6 +618,19 @@ ignore = [
     assert!(!advisory_policy_problems(none, two, last_day).is_empty());
     let comment_only = "[advisories]\nignore = [] # \"RUSTSEC-2026-0387\" was fixed\n";
     assert!(audit_ignores(comment_only).is_empty());
+    // An id quoted in another entry's comment must not hide its own window.
+    let neighbour = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0011\", # see \"RUSTSEC-0000-0012\"\n    \"RUSTSEC-0000-0012\", # EXPIRES 2027-01-31\n]\n";
+    assert_eq!(
+        audit_ignores(neighbour),
+        vec![
+            ("RUSTSEC-0000-0011".to_string(), None),
+            ("RUSTSEC-0000-0012".to_string(), Some(last_day)),
+        ]
+    );
+    assert_eq!(
+        advisory_policy_problems(none, neighbour, last_day + 1).len(),
+        1
+    );
     // An EXPIRES on a line with two entries is ambiguous; a trailing
     // character after the date is a typo.
     let ambiguous = "[advisories]\nignore = [\"RUSTSEC-0000-0009\", \"RUSTSEC-2026-0387\"] # EXPIRES 2027-01-31\n";
