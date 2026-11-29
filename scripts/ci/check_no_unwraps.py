@@ -702,7 +702,14 @@ def workspace_members() -> tuple[list[Path], list[str]]:
     problems: list[str] = []
     for pattern in members:
         if glob.has_magic(pattern):
-            matches = [Path(m) for m in sorted(glob.glob(str(root / pattern)))]
+            # cargo's glob matches dot-directories and `**` across levels;
+            # Python's needs both asked for (include_hidden is 3.11+).
+            try:
+                found = glob.glob(str(root / pattern), recursive=True, include_hidden=True)
+            except TypeError:
+                problems.append(f"workspace member glob {pattern!r} needs Python 3.11+; fails closed")
+                continue
+            matches = [Path(m) for m in sorted(found)]
         else:
             matches = [root / pattern]
         for m in matches:
