@@ -393,6 +393,21 @@ mod build_manifest_expect {
     }
 }
 
+#[test]
+fn release_builder_provisions_python_for_the_ci_gate_tests() {
+    // `cargo test --workspace --release` runs inside Dockerfile.builder,
+    // and tests/ci_gate_tripwires.rs drives the Python CI gates, so the
+    // builder must ship python3.
+    let dockerfile = read_repo_file("Dockerfile.builder");
+    assert!(
+        dockerfile
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .any(|l| l.split_whitespace().any(|w| w == "python3")),
+        "Dockerfile.builder must apt-install python3 for the CI gate tests"
+    );
+}
+
 // ── time-boxed advisory ignores ─────────────────────────────────────
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's

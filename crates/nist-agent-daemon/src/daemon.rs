@@ -518,6 +518,45 @@ mod tests {
         );
     }
 
+    /// The per-connection read is capped: a request longer than
+    /// `MAX_REQUEST_BYTES` is refused even when its prefix is a valid
+    /// request. The client sends no newline and keeps its write half
+    /// open, so a daemon that buffered until newline or EOF (no bounded
+    /// reader) would never answer and the timeout fails the test.
+    #[tokio::test]
+    async fn over_length_request_is_refused_not_dispatched() {
+        let (_tmp, mut daemon) = fixture_daemon();
+        let path = daemon.bind().unwrap();
+        let server = tokio::spawn(async move {
+            daemon.serve_once().await.unwrap();
+        });
+        let stream = UnixStream::connect(&path).await.expect("connect");
+        let (r, mut w) = stream.into_split();
+        let line = IpcRequest::Status.to_line();
+        let mut payload = line.trim_end().as_bytes().to_vec();
+        payload.extend(vec![b' '; MAX_REQUEST_BYTES as usize + 512]);
+        w.write_all(&payload).await.unwrap();
+        // `w` stays open (no newline, no EOF) until the reply arrives.
+
+        let mut reader = BufReader::new(r);
+        let mut buf = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reader.read_line(&mut buf),
+        )
+        .await
+        .expect("the daemon must answer at the byte limit, not wait for newline or EOF")
+        .unwrap();
+        drop(w);
+        match IpcResponse::from_line(&buf).unwrap() {
+            IpcResponse::Error { message, .. } => {
+                assert!(message.contains("byte limit"), "got {message}")
+            }
+            other => panic!("over-length request must be refused, got {other:?}"),
+        }
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn malformed_request_returns_error_response() {
         let (_tmp, mut daemon) = fixture_daemon();

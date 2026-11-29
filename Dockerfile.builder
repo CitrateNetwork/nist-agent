@@ -31,6 +31,9 @@ ARG RUST_VERSION=stable
 # - git + ca-certificates → rustup + Cargo dep fetch (cached only
 #   during build; runtime is air-gap-safe).
 # - curl → rustup-init download.
+# - python3 → the release-profile `cargo test --workspace` runs
+#   crates/nist-agent-release/tests/ci_gate_tripwires.rs, which drives
+#   the Python CI gates under scripts/ci/.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         clang \
@@ -40,6 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
         openssh-client \
         pkg-config \
+        python3 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
