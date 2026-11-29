@@ -65,6 +65,11 @@ pub enum ReleaseError {
     #[error("daemon entry mismatch: {reason}")]
     DaemonEntryMismatch { reason: String },
 
+    /// The manifest carries an artifact kind the release does not
+    /// produce (e.g. a model entry the CLI would trust for SI-7).
+    #[error("unexpected {kind} entry in the manifest: {path}")]
+    UnexpectedArtifactKind { kind: String, path: String },
+
     /// The manifest's `version` or `git_rev` differs from the release
     /// being signed.
     #[error("manifest {field} is {found:?}, expected {expected:?}")]

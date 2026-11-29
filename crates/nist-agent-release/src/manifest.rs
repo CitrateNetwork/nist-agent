@@ -242,6 +242,19 @@ impl ReleaseManifest {
         Ok(())
     }
 
+    /// Refuse any entry whose kind is in `kinds`. The release signer
+    /// passes the kinds a release does not produce, so a build-written
+    /// manifest cannot add, say, a model entry the CLI trusts for SI-7.
+    pub fn refuse_kinds(&self, kinds: &[ArtifactKind]) -> Result<(), ReleaseError> {
+        match self.artifacts.iter().find(|a| kinds.contains(&a.kind)) {
+            Some(a) => Err(ReleaseError::UnexpectedArtifactKind {
+                kind: format!("{:?}", a.kind),
+                path: a.path.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Require `version` and `git_rev` to equal the release being signed.
     pub fn require_release_identity(
         &self,
@@ -409,6 +422,33 @@ mod tests {
             matches!(err, ReleaseError::DaemonEntryMismatch { .. }),
             "{err:?}"
         );
+    }
+
+    // The CLI trusts the first model entry as SI-7 truth; a release that
+    // ships no model must not carry a signed model / capsule entry.
+    #[test]
+    fn refuse_kinds_rejects_an_unproduced_model_entry() {
+        let m = sample(); // carries Model and ModelLicense entries
+        let err = m
+            .refuse_kinds(&[
+                ArtifactKind::Model,
+                ArtifactKind::ModelLicense,
+                ArtifactKind::Capsule,
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::UnexpectedArtifactKind { .. }),
+            "{err:?}"
+        );
+        let mut only_daemon = sample();
+        only_daemon.artifacts.truncate(1);
+        only_daemon
+            .refuse_kinds(&[
+                ArtifactKind::Model,
+                ArtifactKind::ModelLicense,
+                ArtifactKind::Capsule,
+            ])
+            .expect("a daemon-only manifest has none of them");
     }
 
     #[test]

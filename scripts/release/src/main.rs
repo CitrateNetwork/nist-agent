@@ -16,7 +16,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use ed25519_dalek::{Signer, SigningKey};
-use nist_agent_release::{ReleaseManifest, SignatureEnvelope};
+use nist_agent_release::{ArtifactKind, ReleaseManifest, SignatureEnvelope};
 use std::fs;
 use std::path::PathBuf;
 
@@ -77,6 +77,11 @@ fn main() -> Result<()> {
     manifest
         .require_release_identity(&args.expect_version, &args.expect_git_rev)
         .context("refusing to sign: release identity")?;
+    // The release bundle ships no model, model license or capsule; an
+    // entry of those kinds did not come from the staging layout.
+    manifest
+        .refuse_kinds(&[ArtifactKind::Model, ArtifactKind::ModelLicense, ArtifactKind::Capsule])
+        .context("refusing to sign: unexpected artifact kind")?;
 
     let out_path = args.out.unwrap_or_else(|| args.input.clone());
 

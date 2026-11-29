@@ -1383,6 +1383,7 @@ fn signer_binds_the_manifest_to_the_gate_hash() {
         signer.contains("required = true")
             && signer.contains("require_daemon_sha256")
             && signer.contains("require_release_identity")
+            && signer.contains("refuse_kinds")
             && signer.contains("hide_env_values = true"),
         "sign-manifest must require the daemon / identity bindings and hide the key's env value"
     );
