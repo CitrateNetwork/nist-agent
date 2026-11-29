@@ -102,11 +102,43 @@ fn every_release_cargo_invocation_is_locked() {
 #[test]
 fn release_audit_covers_the_signer_lockfile() {
     let wf = release_workflow();
+    let lines: Vec<&str> = wf.lines().collect();
+    let step_starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].trim_start().starts_with("- name:"))
+        .collect();
+    let step_of = |i: usize| step_starts.iter().rev().find(|&&s| s <= i).copied();
+    let audit_line = (0..lines.len())
+        .find(|&i| {
+            let t = lines[i].trim_start();
+            !t.starts_with('#')
+                && t.starts_with("cargo audit")
+                && t.contains("--file scripts/release/Cargo.lock")
+        })
+        .expect("release.yml must run cargo audit --file scripts/release/Cargo.lock");
+    let audit_step = step_of(audit_line).expect("the signer audit sits in a step");
     assert!(
-        wf.lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .any(|l| l.contains("cargo audit") && l.contains("--file scripts/release/Cargo.lock")),
-        "release.yml must run cargo audit --file scripts/release/Cargo.lock before signing"
+        lines[audit_step].contains("cargo-audit gate"),
+        "the signer audit must be part of the blocking cargo-audit gate step"
+    );
+    let step_end = step_starts
+        .iter()
+        .find(|&&s| s > audit_step)
+        .copied()
+        .unwrap_or(lines.len());
+    assert!(
+        !lines[audit_step..step_end]
+            .iter()
+            .any(|l| l.contains("continue-on-error") || l.contains("|| true")),
+        "the cargo-audit gate step must not tolerate a failing audit"
+    );
+    let sign_step = step_starts
+        .iter()
+        .copied()
+        .find(|&s| lines[s].contains("sign release manifest"))
+        .expect("release.yml has a sign release manifest step");
+    assert!(
+        audit_step < sign_step,
+        "the signer audit must run before signing"
     );
 }
 
@@ -558,6 +590,10 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
             let mentions_expiry = text
                 .lines()
                 .any(|l| l.contains("EXPIRES ") && l.contains(id.as_str()));
+            assert!(
+                lines.len() == 1 || !lines.iter().any(|l| l.contains("EXPIRES ")),
+                "{id}: listed on several lines while one carries an EXPIRES; keep one entry"
+            );
             let until = match lines.as_slice() {
                 [line] => {
                     let value = toml_value_part(line);
@@ -714,4 +750,7 @@ ignore = [
     // without the id, cannot be tied to an entry either.
     let detached = "[advisories]\nignore = [\n    # reason; EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0016\",\n]\n";
     assert!(std::panic::catch_unwind(|| audit_ignores(detached)).is_err());
+    // A duplicated entry whose copy carries the window cannot hide it.
+    let duplicated = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0017\", # EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0017\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(duplicated)).is_err());
 }
