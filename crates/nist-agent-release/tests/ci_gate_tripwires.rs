@@ -720,6 +720,39 @@ fn unwrap_gate_scans_workspace_members_outside_the_scan_folders() {
     fs::remove_dir_all(&root).expect("clean fixture");
 }
 
+#[test]
+fn unwrap_gate_member_globs_match_dot_directories_and_recursive_patterns() {
+    // cargo's glob matches names starting with `.` and `**` across levels.
+    for (members, crate_dir) in [
+        ("\"components/*\"", "components/.hidden"),
+        ("\"plugins/**/crate\"", "plugins/x/y/crate"),
+    ] {
+        let root = unwrap_gate_fixture("ws-glob", "pub fn one() -> u32 {\n    1\n}\n");
+        write_fixture_file(
+            &root,
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"crates/demo\", {members}]\n"),
+        );
+        write_fixture_file(
+            &root,
+            &format!("{crate_dir}/Cargo.toml"),
+            "[package]\nname = \"m\"\n",
+        );
+        write_fixture_file(
+            &root,
+            &format!("{crate_dir}/src/lib.rs"),
+            "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+        );
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(
+            code, 1,
+            "{members}: member {crate_dir} must be scanned; got {code}: {log}"
+        );
+        assert!(log.contains(&format!("{crate_dir}/src/lib.rs:2:")), "{log}");
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unwrap_gate_fails_closed_on_a_symlink_before_dotdot_in_a_reference() {
