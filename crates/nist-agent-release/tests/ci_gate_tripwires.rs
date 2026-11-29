@@ -600,8 +600,9 @@ fn block_at(code: &str, from: usize) -> Option<(usize, usize)> {
 
 /// True when `impl Drop for <ty>` has a `fn drop` whose body contains
 /// `stmt` as a top-level statement: in executable code (not a comment
-/// or string) and not nested inside a conditional, loop, closure or
-/// other inner block, so the wipe runs on every drop.
+/// or string), not nested inside a conditional, loop, closure or other
+/// inner block, and with no `return` or `?` anywhere in the body that
+/// could leave before it, so the wipe runs on every drop.
 fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
     let code = code_only(src);
     let Some(impl_at) = code.find(&format!("impl Drop for {ty}")) else {
@@ -616,9 +617,16 @@ fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
     let Some((open, close)) = block_at(&code, impl_open + fn_at) else {
         return false;
     };
+    let body = &code[open + 1..close];
+    let has_return = body
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|tok| tok == "return");
+    if has_return || body.contains('?') {
+        return false;
+    }
     let mut top = String::new();
     let mut depth = 0usize;
-    for ch in code[open + 1..close].chars() {
+    for ch in body.chars() {
         match ch {
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),

@@ -330,10 +330,13 @@ def is_test_module_file(
     depth: int = 0,
 ) -> bool:
     """True when `path` is the file of a module that exists only in the
-    test build: declared by `#[cfg(test)] mod <name>;` (every top-level
-    declaration of that name in the parent is gated), or declared by a
-    parent file that is itself a test module file. Files reused through
-    `#[path]` are never test-only. Anything not recognised is scanned.
+    test build. Every candidate parent (lib.rs, main.rs, mod.rs, <dir>.rs)
+    that declares `mod <name>;` must agree: each of its top-level
+    declarations is `#[cfg(test)]`-gated, or the parent is itself a test
+    module file. One production declaration anywhere (for example a
+    binary's main.rs next to a test-only declaration in lib.rs) makes the
+    file production. Files reused through `#[path]` are never test-only.
+    Anything not recognised is scanned.
     """
     if depth > 32 or path.resolve() in path_targets:
         return False
@@ -342,6 +345,7 @@ def is_test_module_file(
     else:
         name, base = path.stem, path.parent
     parents = [base / "lib.rs", base / "main.rs", base / "mod.rs", base.parent / (base.name + ".rs")]
+    declared = False
     for parent in parents:
         if parent == path:
             continue
@@ -351,11 +355,13 @@ def is_test_module_file(
         decls = _top_level_external_mods(code).get(name)
         if not decls:
             continue
+        declared = True
         if all(decls):
-            return True
+            continue
         if is_test_module_file(parent, cache, path_targets, depth + 1):
-            return True
-    return False
+            continue
+        return False  # a production declaration builds this file
+    return declared
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
@@ -369,7 +375,9 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     """
     violations: list[tuple[Path, int, str]] = []
     cache: dict[Path, str | None] = {}
-    path_targets = path_attr_targets(files)
+    # `#[path]` users anywhere in the tree count, also in --files mode
+    # where the referencing file may not be among the changed files.
+    path_targets = path_attr_targets(sorted(set(files) | set(collect_rust_files([]))))
     for path in files:
         rel = str(path.relative_to(PROJECT_ROOT))
         if is_excluded_rust(rel):
