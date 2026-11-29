@@ -109,11 +109,21 @@ yanked = "deny"
 #   ANSI-escape logging (1): via a transitive log dep; remediated with
 #     the structured-logging migration in S-13 prep.
 #
+#   2026-11-28 reconcile: citrate-agent-core re-pinned to the manifest
+#     rev aa12b10 and the lockfile lifted to wasmtime/wasmtime-wasi
+#     49.0.7, zstd 0.14.5, rustls 0.23.46, rustls-webpki 0.103.17,
+#     webpki-roots 1.0.12, tokio 1.54.1, url 2.5.9 and pulldown-cmark
+#     0.13.6. That clears every wasmtime, rustls, webpki, tokio, url,
+#     zstd and pulldown-cmark advisory. Three remain with no fix
+#     reachable from this lockfile (below): crypto-bigint 0.5 (time-boxed
+#     to 2027-01-31, the owner-approved window citrate-agent-runtime
+#     carries for the same advisory), chrono and pin-utils (unmaintained).
+#
 # Every entry has a one-line reason linking the upstream gate.
 # These ignores MUST be empty before the v1.0.0 tag.
 ignore = [
     # ── ANSI-escape logger advisory ───────────────────────────
-    { id = "RUSTSEC-2025-0055", reason = "ANSI escape logging vulnerability via transitive log dep; remediation tracked in S-13 prep alongside structured-logging migration" },
+    { id = "RUSTSEC-2025-0055", reason = "ANSI escape logging vulnerability via tracing-subscriber 0.2 (ark-relations, citrate-chain); remediation tracked in S-13 prep alongside structured-logging migration; re-review window set 2026-11-28, EXPIRES 2027-01-31" },
     # ── unmaintained transitive crates (no safe upgrade available) ──
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained (via Slint text/render stack, build/render-time only); no safe upgrade — track a Slint bump that moves to harfrust — S-13" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained (via Slint font parsing, build/render-time only); no safe upgrade — track a Slint bump that moves to skrifa — S-13" },
@@ -121,6 +131,10 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste crate unmaintained (via runtime transitive); replace via upstream PR — S-13" },
     { id = "RUSTSEC-2025-0124", reason = "rand_os crate unmaintained (via runtime transitive); replace via upstream PR — S-13" },
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (via runtime workspace dep); runtime BACKLOG #124-adjacent migration — S-13" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (transitive: citrate-chain citrate-consensus at f4a0781, the Slint UI runtime, and serde_with via ark-serialize); no maintained release; clears when those upstreams move off chrono" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (build-time only: slint-build -> spin_on); no safe upgrade; clears with a Slint release that drops spin_on" },
+    # ── time-boxed: EXPIRES 2027-01-31 ──────────────────────────
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing variability via elliptic-curve 0.13 (k256/p256, incl. nist-agent-chain); the fix is the 0.14 curve line, still blocked upstream by revm-precompile and bip32. Same owner-approved window as citrate-agent-runtime audit.toml; EXPIRES 2027-01-31" },
 ]
 
 [bans]

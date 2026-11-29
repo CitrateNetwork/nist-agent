@@ -96,6 +96,52 @@ fn every_release_cargo_invocation_is_locked() {
     );
 }
 
+/// The release signer runs from its own lockfile (scripts/release) with
+/// the signing key, so the blocking release audit must cover that
+/// lockfile too, not only the workspace's.
+#[test]
+fn release_audit_covers_the_signer_lockfile() {
+    let wf = release_workflow();
+    let lines: Vec<&str> = wf.lines().collect();
+    let step_starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].trim_start().starts_with("- name:"))
+        .collect();
+    let step_of = |i: usize| step_starts.iter().rev().find(|&&s| s <= i).copied();
+    let audit_line = (0..lines.len())
+        .find(|&i| {
+            let t = lines[i].trim_start();
+            !t.starts_with('#')
+                && t.starts_with("cargo audit")
+                && t.contains("--file scripts/release/Cargo.lock")
+        })
+        .expect("release.yml must run cargo audit --file scripts/release/Cargo.lock");
+    let audit_step = step_of(audit_line).expect("the signer audit sits in a step");
+    assert!(
+        lines[audit_step].contains("cargo-audit gate"),
+        "the signer audit must be part of the blocking cargo-audit gate step"
+    );
+    let step_end = step_starts
+        .iter()
+        .find(|&&s| s > audit_step)
+        .copied()
+        .unwrap_or(lines.len());
+    assert!(
+        !lines[audit_step..step_end]
+            .iter()
+            .any(|l| l.contains("continue-on-error") || l.contains("|| true")),
+        "the cargo-audit gate step must not tolerate a failing audit"
+    );
+    let sign_step = step_starts
+        .iter()
+        .copied()
+        .find(|&s| lines[s].contains("sign release manifest"))
+        .expect("release.yml has a sign release manifest step");
+    assert!(
+        audit_step < sign_step,
+        "the signer audit must run before signing"
+    );
+}
+
 /// FUA-NIST-AGENT-01 (hash binding): the artifact that ships must BE
 /// the artifact the reproducibility gate verified — same job
 /// artifact, hash-compared, never a third rebuild between the check
@@ -360,4 +406,366 @@ fn release_builder_provisions_python_for_the_ci_gate_tests() {
             .any(|l| l.split_whitespace().any(|w| w == "python3")),
         "Dockerfile.builder must apt-install python3 for the CI gate tests"
     );
+}
+
+// ── time-boxed advisory ignores ─────────────────────────────────────
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Parse an exact `YYYY-MM-DD` Gregorian date to days since the epoch;
+/// None for anything else (wrong shape, month 13, February 30, ...).
+fn parse_date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = s.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    (1..=days_in_month(y, m))
+        .contains(&d)
+        .then(|| days_from_civil(y, m, d))
+}
+
+/// The expiry day named by an `EXPIRES YYYY-MM-DD` token in `text`, if
+/// any. The token must be exactly a valid Gregorian date followed by the
+/// end of the text or a non-date character (space, quote, `;`, `,`, `)`).
+/// Panics on a malformed token, or on more than one EXPIRES, so a typo
+/// cannot silently move, extend or disable a window.
+fn expiry_in(text: &str, id: &str) -> Option<i64> {
+    let mut found = text.match_indices("EXPIRES ");
+    let (at, _) = found.next()?;
+    assert!(found.next().is_none(), "{id}: more than one EXPIRES");
+    let rest = &text[at + "EXPIRES ".len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    Some(parse_date(&token).unwrap_or_else(|| panic!("{id}: malformed EXPIRES date {token:?}")))
+}
+
+/// Effective `[advisories] ignore` entries of deny.toml, each with the
+/// expiry written in its reason. Entries may be `{ id, reason }` tables
+/// or bare id strings (no reason, so no window).
+fn deny_ignores(text: &str) -> Vec<(String, Option<i64>)> {
+    let doc: toml::Value = toml::from_str(text).expect("deny.toml parses");
+    let Some(list) = doc
+        .get("advisories")
+        .and_then(|a| a.get("ignore"))
+        .and_then(|i| i.as_array())
+    else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|e| match e {
+            toml::Value::String(id) => (id.clone(), None),
+            toml::Value::Table(t) => {
+                let id = t
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .expect("ignore table has an id")
+                    .to_string();
+                let reason = t.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let until = expiry_in(reason, &id);
+                (id, until)
+            }
+            other => panic!("unexpected deny.toml ignore entry: {other:?}"),
+        })
+        .collect()
+}
+
+/// The value part of a TOML line: everything before a `#` that starts a
+/// comment outside a basic (`"`) or literal (`'`) string.
+fn toml_value_part(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
+}
+
+/// Effective `[advisories] ignore` ids of .cargo/audit.toml (read from the
+/// parsed TOML, so any quoting or layout counts), each with the expiry
+/// written in the comment of the one line whose value part holds it.
+/// Panics when an id that carries an EXPIRES anywhere cannot be tied to
+/// exactly one entry line holding only that entry, so a window cannot be
+/// dropped by layout.
+fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
+    let doc: toml::Value = toml::from_str(text).expect(".cargo/audit.toml parses");
+    let ids: Vec<String> = doc
+        .get("advisories")
+        .and_then(|a| a.get("ignore"))
+        .and_then(|i| i.as_array())
+        .map(|l| {
+            l.iter()
+                .map(|v| {
+                    v.as_str()
+                        .expect("audit ignore entries are strings")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Every EXPIRES written in an entry line's comment must belong to the
+    // single entry on that line.
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let value = toml_value_part(line);
+        if line[value.len()..].contains("EXPIRES ") {
+            assert_eq!(
+                value.matches("RUSTSEC-").count(),
+                1,
+                "an EXPIRES comment must sit on a line holding exactly one entry: {line}"
+            );
+        }
+    }
+    // A window on a comment-only line inside the ignore array cannot be
+    // tied to an entry, whatever it names.
+    let mut in_array = false;
+    for line in text.lines() {
+        let value = toml_value_part(line).trim();
+        if !in_array && value.starts_with("ignore") && value.contains('[') {
+            in_array = !value.contains(']');
+            continue;
+        }
+        if in_array {
+            if value.is_empty() && line.contains("EXPIRES ") {
+                panic!("an EXPIRES on its own comment line inside the ignore array: {line}");
+            }
+            if value.contains(']') {
+                in_array = false;
+            }
+        }
+    }
+    // A window written anywhere else for an ignored id (a preceding
+    // comment line, another entry's comment) cannot be tied to its entry.
+    for line in text.lines() {
+        if !line.contains("EXPIRES ") {
+            continue;
+        }
+        let value = toml_value_part(line);
+        for id in &ids {
+            if line.contains(id.as_str())
+                && !(value.contains(&format!("\"{id}\"")) || value.contains(&format!("'{id}'")))
+            {
+                panic!("{id}: an EXPIRES outside its own entry line cannot be tied to it: {line}");
+            }
+        }
+    }
+    ids.iter()
+        .map(|id| {
+            let quoted = [format!("\"{id}\""), format!("'{id}'")];
+            let holds = |l: &str| {
+                quoted
+                    .iter()
+                    .any(|q| toml_value_part(l).contains(q.as_str()))
+            };
+            let lines: Vec<&str> = text.lines().filter(|l| holds(l)).collect();
+            // An id spelled with escapes decodes to the same advisory but
+            // cannot be found in the text; require the literal spelling so
+            // its window can always be read.
+            assert!(
+                !lines.is_empty(),
+                "{id}: write the ignore entry literally (no escapes) so its EXPIRES can be read"
+            );
+            let comment_of = |l: &'_ str| -> String { l[toml_value_part(l).len()..].to_string() };
+            let mentions_expiry = text
+                .lines()
+                .any(|l| l.contains("EXPIRES ") && l.contains(id.as_str()));
+            assert!(
+                lines.len() == 1 || !lines.iter().any(|l| l.contains("EXPIRES ")),
+                "{id}: listed on several lines while one carries an EXPIRES; keep one entry"
+            );
+            let until = match lines.as_slice() {
+                [line] => {
+                    let value = toml_value_part(line);
+                    let entries = value.matches("RUSTSEC-").count();
+                    let until = expiry_in(&comment_of(line), id);
+                    assert!(
+                        until.is_none() || entries == 1,
+                        "{id}: an EXPIRES must sit on a line holding only its own entry: {line}"
+                    );
+                    until
+                }
+                _ => None,
+            };
+            assert!(
+                until.is_some() || !mentions_expiry || lines.len() == 1,
+                "{id}: its EXPIRES cannot be tied to exactly one entry line"
+            );
+            (id.clone(), until)
+        })
+        .collect()
+}
+
+/// Advisories whose ignore must always be time-boxed while present.
+const MUST_BE_TIME_BOXED: &[&str] = &["RUSTSEC-2026-0387", "RUSTSEC-2025-0055"];
+
+/// Problems with the two advisory gates' ignore policies as of `today`
+/// (days since epoch).
+fn advisory_policy_problems(deny: &str, audit: &str, today: i64) -> Vec<String> {
+    let deny = deny_ignores(deny);
+    let audit = audit_ignores(audit);
+    let mut problems = Vec::new();
+    for (file, entries) in [("deny.toml", &deny), (".cargo/audit.toml", &audit)] {
+        for (id, until) in entries.iter() {
+            match until {
+                Some(day) if today > *day => {
+                    problems.push(format!("{file}: {id} is past its EXPIRES date"))
+                }
+                None if MUST_BE_TIME_BOXED.contains(&id.as_str()) => problems.push(format!(
+                    "{file}: {id} must carry an EXPIRES date while ignored"
+                )),
+                _ => {}
+            }
+        }
+    }
+    // An advisory ignored by both gates keeps one window.
+    for (id, until) in &deny {
+        if let Some((_, other)) = audit.iter().find(|(a, _)| a == id) {
+            if other != until {
+                problems.push(format!(
+                    "{id}: deny.toml and .cargo/audit.toml windows differ"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// cargo-deny and cargo-audit apply ignore entries without a date check,
+/// so this enforces the `EXPIRES YYYY-MM-DD` written next to them in
+/// deny.toml (CI `cargo deny`) and .cargo/audit.toml (the release
+/// `cargo audit` gate): once a date passes, the suite fails until the
+/// advisory is fixed or the window is renewed.
+#[test]
+fn time_boxed_advisory_ignores_have_not_expired() {
+    let deny = read_repo_file("deny.toml");
+    let audit = read_repo_file(".cargo/audit.toml");
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs() as i64
+        / 86_400;
+    let problems = advisory_policy_problems(&deny, &audit, today);
+    assert!(problems.is_empty(), "advisory ignore policy: {problems:#?}");
+}
+
+#[test]
+fn advisory_expiry_policy_catches_expiry_typos_and_drift() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(parse_date("2027-01-31"), Some(20_849));
+    assert_eq!(parse_date("2028-02-29"), Some(days_from_civil(2028, 2, 29)));
+    for bad in [
+        "2027-02-29",
+        "2027-02-31",
+        "2027-01-91",
+        "2027-13-01",
+        "2027-00-10",
+        "27-01-31",
+        "2027-1-31x",
+        "2027/01/31",
+        "2027-01-311",
+    ] {
+        assert_eq!(parse_date(bad), None, "{bad} must be rejected");
+    }
+    let deny = r#"[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "x; EXPIRES 2027-01-31" },
+    { id = "RUSTSEC-0000-0002", reason = "no window" },
+]
+"#;
+    let audit = "[advisories]\nignore = [\n    \"RUSTSEC-2026-0387\", # x; EXPIRES 2027-01-31\n]\n";
+    let last_day = 20_849;
+    assert!(advisory_policy_problems(deny, audit, last_day).is_empty());
+    // The first UTC day after the window fails, in both files.
+    assert_eq!(advisory_policy_problems(deny, audit, last_day + 1).len(), 2);
+    // Removing the advisory entirely (fixed upstream) is allowed.
+    let none = "[advisories]\nignore = []\n";
+    assert!(advisory_policy_problems(none, none, last_day + 400).is_empty());
+    // Dropping the window while still ignoring is not.
+    let unboxed = deny.replace("x; EXPIRES 2027-01-31", "x");
+    assert!(!advisory_policy_problems(&unboxed, none, last_day).is_empty());
+    // The two gates must agree on the window.
+    let later = audit.replace("2027-01-31", "2027-06-30");
+    assert!(!advisory_policy_problems(deny, &later, last_day).is_empty());
+    // Any TOML spelling of an effective ignore is seen: a literal string,
+    // several ids on one line; an id named only in a comment is not.
+    let literal = "[advisories]\nignore = ['RUSTSEC-2026-0387']\n";
+    assert!(!advisory_policy_problems(none, literal, last_day).is_empty());
+    let two = "[advisories]\nignore = [\"RUSTSEC-0000-0009\", \"RUSTSEC-2026-0387\"]\n";
+    assert_eq!(audit_ignores(two).len(), 2);
+    assert!(!advisory_policy_problems(none, two, last_day).is_empty());
+    let comment_only = "[advisories]\nignore = [] # \"RUSTSEC-2026-0387\" was fixed\n";
+    assert!(audit_ignores(comment_only).is_empty());
+    // An id quoted in another entry's comment must not hide its own window.
+    let neighbour = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0011\", # see \"RUSTSEC-0000-0012\"\n    \"RUSTSEC-0000-0012\", # EXPIRES 2027-01-31\n]\n";
+    assert_eq!(
+        audit_ignores(neighbour),
+        vec![
+            ("RUSTSEC-0000-0011".to_string(), None),
+            ("RUSTSEC-0000-0012".to_string(), Some(last_day)),
+        ]
+    );
+    assert_eq!(
+        advisory_policy_problems(none, neighbour, last_day + 1).len(),
+        1
+    );
+    // An EXPIRES on a line with two entries is ambiguous; a trailing
+    // character after the date is a typo.
+    let ambiguous = "[advisories]\nignore = [\"RUSTSEC-0000-0009\", \"RUSTSEC-2026-0387\"] # EXPIRES 2027-01-31\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(ambiguous)).is_err());
+    let trailing = deny.replace("EXPIRES 2027-01-31", "EXPIRES 2027-01-311");
+    assert!(std::panic::catch_unwind(|| deny_ignores(&trailing)).is_err());
+    let impossible = deny.replace("EXPIRES 2027-01-31", "EXPIRES 2027-02-30");
+    assert!(std::panic::catch_unwind(|| deny_ignores(&impossible)).is_err());
+    // An escaped spelling of an id (decodes to the same advisory) and an
+    // EXPIRES comment on a line with no entry both fail closed.
+    let escaped =
+        "[advisories]\nignore = [\n    \"RUSTSEC-0000-\\u00300013\", # EXPIRES 2027-01-31\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(escaped)).is_err());
+    let orphan = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0014\",\n] # EXPIRES 2027-01-31\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(orphan)).is_err());
+    let preceding = "[advisories]\nignore = [\n    # RUSTSEC-0000-0015 EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0015\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(preceding)).is_err());
+    // A window on its own comment line inside the ignore array, even
+    // without the id, cannot be tied to an entry either.
+    let detached = "[advisories]\nignore = [\n    # reason; EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0016\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(detached)).is_err());
+    // A duplicated entry whose copy carries the window cannot hide it.
+    let duplicated = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0017\", # EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0017\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(duplicated)).is_err());
 }
