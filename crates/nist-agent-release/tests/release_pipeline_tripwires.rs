@@ -479,6 +479,18 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
                 .collect()
         })
         .unwrap_or_default();
+    // Every EXPIRES written in an entry line's comment must belong to the
+    // single entry on that line.
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let value = toml_value_part(line);
+        if line[value.len()..].contains("EXPIRES ") {
+            assert_eq!(
+                value.matches("RUSTSEC-").count(),
+                1,
+                "an EXPIRES comment must sit on a line holding exactly one entry: {line}"
+            );
+        }
+    }
     ids.iter()
         .map(|id| {
             let quoted = [format!("\"{id}\""), format!("'{id}'")];
@@ -488,6 +500,13 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
                     .any(|q| toml_value_part(l).contains(q.as_str()))
             };
             let lines: Vec<&str> = text.lines().filter(|l| holds(l)).collect();
+            // An id spelled with escapes decodes to the same advisory but
+            // cannot be found in the text; require the literal spelling so
+            // its window can always be read.
+            assert!(
+                !lines.is_empty(),
+                "{id}: write the ignore entry literally (no escapes) so its EXPIRES can be read"
+            );
             let comment_of = |l: &'_ str| -> String { l[toml_value_part(l).len()..].to_string() };
             let mentions_expiry = text
                 .lines()
@@ -639,4 +658,11 @@ ignore = [
     assert!(std::panic::catch_unwind(|| deny_ignores(&trailing)).is_err());
     let impossible = deny.replace("EXPIRES 2027-01-31", "EXPIRES 2027-02-30");
     assert!(std::panic::catch_unwind(|| deny_ignores(&impossible)).is_err());
+    // An escaped spelling of an id (decodes to the same advisory) and an
+    // EXPIRES comment on a line with no entry both fail closed.
+    let escaped =
+        "[advisories]\nignore = [\n    \"RUSTSEC-0000-\\u00300013\", # EXPIRES 2027-01-31\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(escaped)).is_err());
+    let orphan = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0014\",\n] # EXPIRES 2027-01-31\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(orphan)).is_err());
 }
