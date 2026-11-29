@@ -38,7 +38,11 @@ ed25519-dalek 3, which the pinned citrate-agent-core and citrate-chain revs
 have not taken.
 
 Same rules as citrate-core scripts/check-dalek-avx512.py, adapted to this
-repo's layout (two lockfiles, the `stable` channel in rust-toolchain.toml).
+repo's layout (two lockfiles, the `stable` channel in rust-toolchain.toml),
+plus rustup channel switches, rustc wrappers, the one-line rust-toolchain
+form and escaped-quote / uppercase-escape spellings. It is pattern-based, not
+a sandbox: a name or separator assembled at run time from variables is out of
+its reach, so review still applies to build-file changes.
 
 Usage: check_dalek_avx512.py [--root .] [--self-test]
 """
@@ -65,10 +69,13 @@ MUST_SEE = ("Cargo.lock", ".github/workflows/ci.yml")
 # array comma (also across lines), or CARGO_ENCODED_RUSTFLAGS' 0x1f (raw, or
 # written as an escape).
 CFG_NIGHTLY = re.compile(
-    r"""--cfg(?:\s+|=|["']\s*,\s*["']|\x1f|\\x1f|\\u001f|\\037)\s*["']?nightly\b"""
+    r"""--cfg(?:\s+|=|\\?["']\s*,\s*\\?["']|\x1f|\\x1[fF]|\\u001[fF]|\\037)\s*\\?["']?nightly\b"""
 )
 REFUSED = [
-    ("RUSTC_BOOTSTRAP", re.compile(r"RUSTC_BOOTSTRAP")),
+    ("RUSTC_BOOTSTRAP", re.compile(r"RUSTC_BOOTSTRAP", re.IGNORECASE)),
+    ("a rustc wrapper or replacement rustc", re.compile(
+        r"""(?:RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|rustc-wrapper|rustc-workspace-wrapper)\s*[:=]\s*["']?(?!sccache\b)[^\s"']"""
+        r"""|^\s*rustc\s*=|\bRUSTC\s*[:=]\s*["']?[^\s"']""", re.IGNORECASE)),
     ("curve25519_dalek_backend = simd/avx512", re.compile(
         r"""curve25519_dalek_backend\s*=\s*\\?["']?(?:simd|avx512|unstable_avx512)\b""")),
     ("an AVX-512 target feature", re.compile(r"avx512(?:ifma|vl)", re.IGNORECASE)),
@@ -76,7 +83,8 @@ REFUSED = [
     ("a nightly or beta toolchain", re.compile(
         r"""\+(?:nightly|beta)\b|rust-toolchain@(?:nightly|beta)|toolchain:\s*["']?(?:nightly|beta)"""
         r"""|RUSTUP_TOOLCHAIN\s*[:=]\s*["']?(?:nightly|beta)|channel\s*=\s*["'](?:nightly|beta)"""
-        r"""|default-toolchain[\s=]+["']?(?:nightly|beta)|RUST_VERSION\s*=\s*["']?(?:nightly|beta)""")),
+        r"""|default-toolchain[\s=]+["']?(?:nightly|beta)|RUST_VERSION\s*=\s*["']?(?:nightly|beta)"""
+        r"""|rustup\s+(?:run|override\s+set|default|toolchain\s+install|install)\s+["']?(?:nightly|beta)""")),
 ]
 STABLE = re.compile(r"^(?:stable|1\.\d+(?:\.\d+)?)$")
 WORKFLOW_TOOLCHAIN = re.compile(r"""^\s*(?:toolchain|RUSTUP_TOOLCHAIN)\s*:\s*["']?([^"'\s#]+)""")
@@ -84,8 +92,15 @@ TOOLCHAIN_CHANNEL = re.compile(r"""^\s*channel\s*=\s*["']([^"']+)["']""")
 DOCKER_TOOLCHAIN = re.compile(r"""(?:RUST_VERSION\s*=|--default-toolchain[\s=]+)\s*["']?([^"'\s\\]+)""")
 
 
-def vtuple(v: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in v.split("-")[0].split("+")[0].split(".")[:3])
+def below_fixed(v: str) -> bool:
+    """True for a version below FIXED; a prerelease of FIXED counts as below."""
+    core, _, pre = v.partition("-")
+    t = tuple(int(p) for p in core.split("+")[0].split(".")[:3])
+    return t < FIXED or (t == FIXED and bool(pre))
+
+
+def major(v: str) -> int:
+    return int(v.split(".")[0])
 
 
 def check_locks(locks: dict[str, dict | None], today: date) -> list[str]:
@@ -100,9 +115,16 @@ def check_locks(locks: dict[str, dict | None], today: date) -> list[str]:
             continue
         versions = [p.get("version", "") for p in lock.get("package", [])
                     if p.get("name") == "curve25519-dalek"]
-        for v in sorted({v for v in versions if vtuple(v) < FIXED}):
+        old = set()
+        for v in versions:
+            try:
+                if below_fixed(v):
+                    old.add(v)
+            except ValueError:
+                errors.append(f"{name}: curve25519-dalek has an unreadable version {v!r} ({ADVISORY})")
+        for v in sorted(old):
             any_old = True
-            if vtuple(v)[0] != ALLOWED_LINE:
+            if major(v) != ALLOWED_LINE:
                 errors.append(
                     f"{name}: curve25519-dalek {v}: only the {ALLOWED_LINE}.x line is covered by "
                     f"the {ADVISORY} ignore; move it to {'.'.join(map(str, FIXED))} or later"
@@ -119,13 +141,14 @@ def scanned(path: str) -> bool:
     """The build configuration this check reads: never tests, fixtures or this script."""
     p = Path(path)
     name = p.name
-    if path == SELF or "fixtures" in p.parts or "tests" in p.parts:
+    if path == SELF or "fixtures" in p.parts:
         return False
     if re.search(r"(?:^test_.*|_tests?)\.(?:py|rs|sh)$", name):
         return False
-    if path.startswith((".github/workflows/", "scripts/")):
+    if path.startswith((".github/", "scripts/")) or name.endswith(".sh"):
         return True
-    if name in ("Cargo.toml", "build.rs", "rust-toolchain", "rust-toolchain.toml") or name.startswith("Dockerfile"):
+    if name in ("Cargo.toml", "build.rs", "rust-toolchain", "rust-toolchain.toml", "Makefile",
+                "justfile", "Justfile") or name.startswith("Dockerfile"):
         return True
     return p.parent.name == ".cargo" and name in ("config", "config.toml")
 
@@ -140,6 +163,11 @@ def check_text(path: str, text: str) -> list[str]:
     why = f"can compile the curve25519-dalek 4.x AVX-512 backend ({ADVISORY})"
     for m in CFG_NIGHTLY.finditer(text):
         errors.append(f"{path}:{_line_of(text, m.start())}: --cfg nightly {why}")
+    if Path(path).name == "rust-toolchain" and "[toolchain]" not in text:
+        # The legacy one-line form: the whole file is the channel name.
+        for n, line in enumerate(text.splitlines(), 1):
+            if line.strip() and not STABLE.match(line.strip()):
+                errors.append(f"{path}:{n}: Rust toolchain '{line.strip()}' is not stable ({ADVISORY})")
     for n, line in enumerate(text.splitlines(), 1):
         for what, rx in REFUSED:
             if rx.search(line):
@@ -221,6 +249,8 @@ def self_test() -> None:
         ("stale: only 5.1.0", {"a": fixed, "b": fixed}, ok_day, 1),
         ("stale: none at all", {"a": _lock(("serde", "1.0.0")), "b": fixed}, ok_day, 1),
         ("unreadable lockfile", {"a": old, "b": None}, ok_day, 1),
+        ("5.1.0 prerelease is not fixed", {"a": old, "b": _lock(("curve25519-dalek", "5.1.0-pre.1"))}, ok_day, 1),
+        ("unreadable version", {"a": old, "b": _lock(("curve25519-dalek", "x"))}, ok_day, 1),
     ]
     wf = ".github/workflows/x.yml"
     text_cases = [
@@ -259,13 +289,28 @@ def self_test() -> None:
         ("dockerfile nightly default", "Dockerfile.builder", "ARG RUST_VERSION=nightly\n", 2),
         ("dockerfile nightly install", "Dockerfile.builder",
          "RUN rustup-init -y --default-toolchain nightly\n", 2),
+        ("cargo +beta", "Dockerfile.node", "RUN cargo +beta build\n", 1),
+        ("RUSTUP_TOOLCHAIN nightly", wf, "      RUSTUP_TOOLCHAIN: nightly-2026-11-01\n", 2),
+        ("rustup override", wf, "        run: rustup override set nightly\n", 1),
+        ("rustup run", "scripts/b.sh", "rustup run nightly cargo build\n", 1),
+        ("rustup default beta", "scripts/b.sh", "rustup default beta\n", 1),
+        ("one-line toolchain file", "rust-toolchain", "nightly-2026-11-01\n", 1),
+        ("one-line stable toolchain file", "rust-toolchain", "stable\n", 0),
+        ("escaped-quote cfg", "Dockerfile", 'ENV RUSTFLAGS=--cfg=\\"nightly\\"\n', 1),
+        ("uppercase 0x1F escape", "scripts/b.sh", "CARGO_ENCODED_RUSTFLAGS=$'--cfg\\x1Fnightly'\n", 1),
+        ("lowercase bootstrap", "scripts/b.sh", "set rustc_bootstrap=1\n", 1),
+        ("rustc wrapper", ".cargo/config.toml", '[build]\nrustc-wrapper = "/tmp/w"\n', 1),
+        ("RUSTC_WRAPPER env", wf, "  RUSTC_WRAPPER: ./wrap.sh\n", 1),
+        ("replacement rustc", ".cargo/config.toml", '[build]\nrustc = "/tmp/rustc"\n', 1),
+        ("sccache wrapper", wf, "  RUSTC_WRAPPER: sccache\n", 0),
     ]
     scan_cases = [
         (".github/workflows/ci.yml", True), ("scripts/release/build.sh", True), (SELF, False),
         ("crates/x/Cargo.toml", True), (".cargo/config.toml", True), ("crates/x/.cargo/config", True),
         ("rust-toolchain.toml", True), ("crates/x/build.rs", True), ("Dockerfile.builder", True),
         ("crates/x/src/lib.rs", False), ("crates/x/tests/t.rs", False), ("scripts/fixtures/x.sh", False),
-        (".cargo/audit.toml", False), ("deny.toml", False),
+        (".cargo/audit.toml", False), ("deny.toml", False), ("crates/x/tests/Cargo.toml", True),
+        ("bootstrap.sh", True), (".github/actions/a/action.yml", True), ("Makefile", True),
     ]
     tree_cases = [("git failed", None, 1), ("blind list", ["README.md"], 1)]
     bad = []
