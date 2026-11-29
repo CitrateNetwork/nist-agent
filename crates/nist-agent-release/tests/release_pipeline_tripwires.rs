@@ -1651,6 +1651,56 @@ fn signing_job_allowlist_closes_review_gaps() {
     assert!(other("      K: ${{ secrets.CHAIN_DEPLOY_KEY }}\n").is_empty());
 }
 
+/// Second review round of the signing-job allowlist.
+#[test]
+fn signing_job_allowlist_closes_second_round_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |runner: &str, step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: {runner}\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let ok = "if [ -z \"$RELEASE_SIGNING_KEY_HEX\" ]; then echo none; fi";
+    assert!(v(&job("ubuntu-latest", "", ok)).is_empty(), "{:?}", v(&job("ubuntu-latest", "", ok)));
+    // 1. top-level keys after the jobs block.
+    for tail in ["env:\n  K: x\n", "defaults:\n  run:\n    shell: perl {0}\n", "concurrency: x\n"] {
+        let wf = format!("{}{tail}", job("ubuntu-latest", "", ok));
+        assert!(!v(&wf).is_empty(), "must catch a top-level key after jobs: {tail}");
+    }
+    // 2. the key's value used other than in an emptiness test.
+    for run in [
+        "echo \"${RELEASE_SIGNING_KEY_HEX:0:32}\"",
+        "echo \"$RELEASE_SIGNING_KEY_HEX\"",
+        "test -n \"${RELEASE_SIGNING_KEY_HEX}\"",
+    ] {
+        assert!(!v(&job("ubuntu-latest", "", run)).is_empty(), "must catch: {run}");
+    }
+    // 3. exact hosted runner labels only.
+    for runner in ["ubuntu-builder", "[self-hosted, ubuntu-latest]", "${{ matrix.os }}"] {
+        assert!(!v(&job(runner, "", ok)).is_empty(), "must catch runner {runner}");
+    }
+    for runner in ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"] {
+        assert!(v(&job(runner, "", ok)).is_empty(), "{runner} is hosted");
+    }
+    // 4. non-block or quoted env keys.
+    let flow = job("ubuntu-latest", "", ok).replace(
+        "        env:\n          RELEASE",
+        "        env: { BASH_ENV: x }\n        with:\n          RELEASE",
+    );
+    assert!(!v(&flow).is_empty(), "flow-form env is refused");
+    assert!(!v(&job("ubuntu-latest", "          \"BASH_ENV\": x\n", ok)).is_empty(), "quoted env names are checked");
+    // 5. artifact actions pinned to the exact upstream commits.
+    let fork = job("ubuntu-latest", "", ok).replace(
+        "    steps:\n",
+        "    steps:\n      - uses: actions/download-artifact@0123456789012345678901234567890123456789\n",
+    );
+    assert!(!v(&fork).is_empty(), "an unknown commit of an allowed action is refused");
+    // 6. other workflows may not use the release environment.
+    assert!(!signing_key_scope::other_workflow_secret_problems("x.yml", "    environment: release\n").is_empty());
+    assert!(!signing_key_scope::other_workflow_secret_problems("x.yml", "    environment:\n      name: release\n").is_empty());
+}
+
 /// Every action the release workflow uses is pinned by a full commit
 /// SHA, not a movable tag.
 #[test]
