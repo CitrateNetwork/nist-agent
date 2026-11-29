@@ -520,6 +520,82 @@ fn unwrap_gate_follows_modules_of_a_path_loaded_file() {
 }
 
 #[test]
+fn unwrap_gate_module_resolution_is_order_independent() {
+    // Each tree hides a production unwrap in a test-named file outside
+    // src/ that rustc compiles as a module; a decoy sits where a wrong
+    // module-directory guess would look.
+    let h = "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n";
+    let cases: [(&str, &str, &[(&str, &str)], &str); 3] = [
+        (
+            // imp.rs sorts before src/: its module directory must already
+            // be known (mod-rs, via #[path]) when it is scanned.
+            "order",
+            "#[path = \"../imp.rs\"]\npub mod imp;\n",
+            &[
+                ("crates/demo/imp.rs", "pub mod h_test;\n"),
+                ("crates/demo/imp/h_test.rs", "// decoy\n"),
+                ("crates/demo/h_test.rs", h),
+            ],
+            "crates/demo/h_test.rs:2:",
+        ),
+        (
+            // A cfg_attr path may not apply; the default file still counts.
+            "cfg-attr-default",
+            "#[path = \"../tests/imp.rs\"]\npub mod imp;\n",
+            &[
+                (
+                    "crates/demo/tests/imp.rs",
+                    "#[cfg_attr(any(), path = \"imp.rs\")]\npub mod h;\n",
+                ),
+                ("crates/demo/tests/h.rs", h),
+            ],
+            "crates/demo/tests/h.rs:2:",
+        ),
+        (
+            // build.rs is a crate root: its modules sit next to it.
+            "build-script",
+            "pub fn one() -> u32 {\n    1\n}\n",
+            &[
+                ("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n"),
+                (
+                    "crates/demo/build.rs",
+                    "mod gen_test;\nfn main() {\n    let _ = gen_test::f(Some(1));\n}\n",
+                ),
+                ("crates/demo/build/gen_test.rs", "// decoy\n"),
+                ("crates/demo/gen_test.rs", h),
+            ],
+            "crates/demo/gen_test.rs:2:",
+        ),
+    ];
+    for (tag, lib, files, want) in cases {
+        let root = unwrap_gate_fixture(tag, lib);
+        for (rel, body) in files {
+            write_fixture_file(&root, rel, body);
+        }
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(
+            code, 1,
+            "{tag}: the hidden module must be scanned; got {code}: {log}"
+        );
+        assert!(log.contains(want), "{tag}: {want} must be flagged: {log}");
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+    // A module declared from a macro variable cannot be followed.
+    let root = unwrap_gate_fixture(
+        "mod-metavar",
+        "macro_rules! m {\n    ($n:ident) => {\n        pub mod $n;\n    };\n}\nm!(h);\n",
+    );
+    write_fixture_file(&root, "crates/demo/src/h.rs", "pub fn f() {}\n");
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(code, 1, "mod $n must fail closed; got {code}: {log}");
+    assert!(
+        log.contains("crates/demo/src/lib.rs:3:") && log.contains("unresolved"),
+        "{log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     // Cargo targets can live outside src/ under test-looking names; the
     // target file and the modules it declares are production code.
