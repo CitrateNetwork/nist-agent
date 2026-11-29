@@ -131,7 +131,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste crate unmaintained (via runtime transitive); replace via upstream PR — S-13" },
     { id = "RUSTSEC-2025-0124", reason = "rand_os crate unmaintained (via runtime transitive); replace via upstream PR — S-13" },
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (via runtime workspace dep); runtime BACKLOG #124-adjacent migration — S-13" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (only via citrate-chain citrate-consensus at the pinned rev f4a0781); no maintained 0.4 release; clears when citrate-chain moves to jiff and the chain pin advances" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (transitive: citrate-chain citrate-consensus at f4a0781, the Slint UI runtime, and serde_with via ark-serialize); no maintained release; clears when those upstreams move off chrono" },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (build-time only: slint-build -> spin_on); no safe upgrade; clears with a Slint release that drops spin_on" },
     # ── time-boxed: EXPIRES 2027-01-31 ──────────────────────────
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing variability via elliptic-curve 0.13 (k256/p256, incl. nist-agent-chain); the fix is the 0.14 curve line, still blocked upstream by revm-precompile and bip32. Same owner-approved window as citrate-agent-runtime audit.toml; EXPIRES 2027-01-31" },
