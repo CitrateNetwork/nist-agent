@@ -938,6 +938,13 @@ mod signing_key_scope {
                 continue;
             };
             let mut names: Vec<String> = Vec::new();
+            if value.starts_with(['{', '[', '|', '>', '&', '*']) {
+                out.push(format!(
+                    "{name}:{}: environment must be a scalar or block mapping",
+                    i + 1
+                ));
+                continue;
+            }
             if value.is_empty() {
                 let base = indent(l);
                 for n in lines[i + 1..]
@@ -1137,6 +1144,12 @@ mod signing_key_scope {
                         .iter()
                         .position(|&x| x == '}')
                         .ok_or("unterminated ${")?;
+                    if chars[i + 2..i + close]
+                        .iter()
+                        .any(|x| matches!(x, '$' | '(' | ')' | '<' | '>' | '`' | '!'))
+                    {
+                        return Err("substitution or indirection inside ${...}".into());
+                    }
                     if let Some(seg) = segments.last_mut() {
                         // Whitespace inside it does not split words.
                         seg.extend(chars[i..=i + close].iter().map(|&x| {
@@ -1261,11 +1274,36 @@ mod signing_key_scope {
         // form is allowed.
         for seg in script.split(['\n', ';', '|', '&']) {
             let seg = seg.trim();
+            let seg = seg
+                .strip_prefix("if ")
+                .or_else(|| seg.strip_prefix("then "))
+                .unwrap_or(seg)
+                .trim();
             if (seg == "set" || seg.starts_with("set ")) && seg != "set -euo pipefail" {
                 return Some(format!(
                     "line {}: `{seg}` (only `set -euo pipefail`)",
                     step.start + 1
                 ));
+            }
+            if (seg == "chmod" || seg.starts_with("chmod "))
+                && seg != "chmod +x signer-bin/sign-manifest"
+            {
+                return Some(format!(
+                    "line {}: `{seg}` (only `chmod +x signer-bin/sign-manifest`)",
+                    step.start + 1
+                ));
+            }
+            // Inline assignments are env too: the same names are banned.
+            for word in seg.split_whitespace() {
+                let Some((name, _)) = word.split_once('=') else {
+                    break;
+                };
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    break;
+                }
+                if let Some(why) = env_name_problem(name) {
+                    return Some(format!("line {}: {why} (inline)", step.start + 1));
+                }
             }
         }
         match commands(&script) {
@@ -1949,6 +1987,26 @@ fn signing_job_allowlist_closes_third_round_gaps() {
         assert!(!other(l).is_empty(), "must catch: {l}");
     }
     assert!(other("    environment: staging\n").is_empty());
+    // Fourth round: substitution hidden in an expansion, inline
+    // assignments to banned names, and chmod of other files.
+    for run in [
+        "x=${x:-$(head -c 40 /proc/self/environ)}",
+        "x=${x:-<(id)}",
+        "PATH=manifest:$PATH",
+        "LD_LIBRARY_PATH=manifest",
+        "IFS=x",
+        "chmod +x manifest/sha256sum",
+        "chmod 755 signer-bin/sign-manifest",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
+    assert!(v(&job("", "chmod +x signer-bin/sign-manifest")).is_empty());
+    for l in [
+        "    environment: { name: release }\n",
+        "    environment: [release]\n",
+    ] {
+        assert!(!other(l).is_empty(), "must catch: {l}");
+    }
 }
 
 /// Every action the release workflow uses is pinned by a full commit
