@@ -78,8 +78,13 @@ fn write_fixture_file(root: &Path, rel: &str, body: &str) {
 }
 
 fn run_unwrap_gate(root: &Path) -> (i32, String) {
+    run_unwrap_gate_with(root, &[])
+}
+
+fn run_unwrap_gate_with(root: &Path, args: &[&str]) -> (i32, String) {
     let out = Command::new("python3")
         .arg(root.join("scripts/ci/check_no_unwraps.py"))
+        .args(args)
         .current_dir(root)
         .output()
         .expect("python3 must be runnable (CI + dev hosts ship it)");
@@ -292,6 +297,38 @@ fn unwrap_gate_treats_external_test_module_files_as_tests() {
         log.contains("=== rust: 2 violations ==="),
         "tests.rs and tests/helpers.rs are test-only: {log}"
     );
+    // --files mode (changed files only) must reach the same verdict for the
+    // #[path]-reused file even though lib.rs is not in the list.
+    let (code, log) = run_unwrap_gate_with(&root, &["--files", "crates/demo/src/shared_t.rs"]);
+    assert_eq!(
+        code, 1,
+        "--files must flag the #[path]-reused file; got {code}: {log}"
+    );
+    assert!(log.contains("crates/demo/src/shared_t.rs:2:"), "{log}");
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_scans_a_module_any_target_declares_for_production() {
+    // lib.rs declares `shared` only for tests, but main.rs builds it into
+    // the binary: shared.rs is production code.
+    let root = unwrap_gate_fixture("lib-and-bin", "#[cfg(test)]\nmod shared;\n");
+    write_fixture_file(
+        &root,
+        "crates/demo/src/main.rs",
+        "mod shared;\nfn main() {\n    println!(\"{}\", shared::v());\n}\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/src/shared.rs",
+        "pub fn v() -> u32 {\n    \"7\".parse::<u32>().unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "a module the binary builds is production; got {code}: {log}"
+    );
+    assert!(log.contains("crates/demo/src/shared.rs:2:"), "{log}");
     fs::remove_dir_all(&root).expect("clean fixture");
 }
 
@@ -605,6 +642,8 @@ fn drop_wipe_check_rejects_a_wipe_that_does_not_always_run() {
     let conditional = "impl Drop for T {\n    fn drop(&mut self) {\n        if self.1 {\n            self.0.zeroize();\n        }\n    }\n}\n";
     let elsewhere =
         "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { self.0.zeroize(); }\n";
+    let early_return = "impl Drop for T {\n    fn drop(&mut self) {\n        if self.1 {\n            return;\n        }\n        self.0.zeroize();\n    }\n}\n";
+    let early_try = "impl Drop for T {\n    fn drop(&mut self) {\n        let _ = (|| -> Option<()> { None })();\n        self.check()?;\n        self.0.zeroize();\n    }\n}\n";
     assert!(drop_impl_wipes(live, "T", wipe));
     for (name, src) in [
         ("line comment", line_commented),
@@ -612,6 +651,8 @@ fn drop_wipe_check_rejects_a_wipe_that_does_not_always_run() {
         ("string literal", in_string),
         ("conditional", conditional),
         ("outside Drop", elsewhere),
+        ("after an early return", early_return),
+        ("after a ? early exit", early_try),
     ] {
         assert!(
             !drop_impl_wipes(src, "T", wipe),
