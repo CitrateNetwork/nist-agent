@@ -452,6 +452,17 @@ fn unwrap_gate_path_and_include_fail_closed() {
             "use std::include as grab;\npub mod h {\n    grab!(\"../tests/h.rs\");\n}\n",
             1,
         ),
+        ("missing-mod-file", "pub mod gone;\n", 1),
+        (
+            "include-by-name",
+            "macro_rules! call {\n    ($m:ident, $a:literal) => {\n        $m!($a);\n    };\n}\npub mod h {\n    call!(include, \"../tests/h.rs\");\n}\n",
+            7,
+        ),
+        (
+            "attr-key-metavar",
+            "macro_rules! m {\n    ($k:ident) => {\n        #[$k = \"../tests/h.rs\"]\n        pub mod h;\n    };\n}\nm!(path);\n",
+            3,
+        ),
         (
             "cfg-attr-concat",
             "#[cfg_attr(all(), path = concat!(\"../tests/\", \"h.rs\"))]\npub mod h;\n",
@@ -486,6 +497,29 @@ fn unwrap_gate_path_and_include_fail_closed() {
 }
 
 #[test]
+fn unwrap_gate_follows_modules_of_a_path_loaded_file() {
+    // rustc treats a file loaded through #[path] like mod.rs: its child
+    // modules sit next to it, here in the excluded tests/ directory.
+    let root = unwrap_gate_fixture(
+        "path-children",
+        "#[path = \"../tests/imp.rs\"]\npub mod imp;\n",
+    );
+    write_fixture_file(&root, "crates/demo/tests/imp.rs", "pub mod h;\n");
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/h.rs",
+        "pub fn h(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "children of a #[path] file are production; got {code}: {log}"
+    );
+    assert!(log.contains("crates/demo/tests/h.rs:2:"), "{log}");
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     // Cargo targets can live outside src/ under test-looking names; the
     // target file and the modules it declares are production code.
@@ -493,7 +527,7 @@ fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     write_fixture_file(
         &root,
         "crates/demo/Cargo.toml",
-        "[package]\nname = \"demo\"\n\n[lib]\npath = \"lib.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"tests/tool.rs\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+        "lib = { path = \"lib.rs\" }\nbin = [{ name = \"other\", path = \"tests/other.rs\" }]\n\n[package]\nname = \"demo\"\n\n[[bin]]  # the tool\nname = \"tool\"\npath = \"tests/tool.rs\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
     );
     write_fixture_file(&root, "crates/demo/lib.rs", "pub mod helper_test;\n");
     write_fixture_file(
@@ -506,12 +540,18 @@ fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
         "crates/demo/tests/tool.rs",
         "fn main() {\n    let o: Option<u8> = None;\n    o.unwrap();\n}\n",
     );
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/other.rs",
+        "fn main() {\n    let o: Option<u8> = None;\n    o.unwrap();\n}\n",
+    );
     let (code, log) = run_unwrap_gate(&root);
     assert_eq!(
         code, 1,
         "cargo target roots must be scanned; got {code}: {log}"
     );
     for rel in [
+        "crates/demo/tests/other.rs:3:",
         "crates/demo/helper_test.rs:2:",
         "crates/demo/tests/tool.rs:3:",
     ] {
