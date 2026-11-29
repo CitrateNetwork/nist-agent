@@ -50,7 +50,9 @@ def run_test_count(command: str) -> int | None:
     if proc.returncode != 0:
         print("ERROR: test count command exited with non-zero status:", file=sys.stderr)
         print(f"  command: {command}", file=sys.stderr)
-        print(f"  stderr:  {proc.stderr.strip()[:500]}", file=sys.stderr)
+        # The tail, not the head: the command prints the failing tests and
+        # errors it found, then the end of the run.
+        print(f"  stderr:\n{proc.stderr.strip()[-6000:]}", file=sys.stderr)
         return None
     # Parse last numeric token from stdout.
     tokens = proc.stdout.split()
