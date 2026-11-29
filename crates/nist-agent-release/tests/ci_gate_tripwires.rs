@@ -525,7 +525,9 @@ fn unwrap_gate_module_resolution_is_order_independent() {
     // src/ that rustc compiles as a module; a decoy sits where a wrong
     // module-directory guess would look.
     let h = "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n";
-    let cases: [(&str, &str, &[(&str, &str)], &str); 3] = [
+    /// (fixture tag, lib.rs, extra files, expected violation prefix)
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case; 3] = [
         (
             // imp.rs sorts before src/: its module directory must already
             // be known (mod-rs, via #[path]) when it is scanned.
