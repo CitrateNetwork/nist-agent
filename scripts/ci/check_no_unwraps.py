@@ -185,17 +185,29 @@ def mask_rust(text: str, comments: list[tuple[int, int]] | None = None) -> str:
     return "".join(out)
 
 
-# An in-file test module is `#[cfg(test)]` on its own line directly
-# followed by `mod <name>`: either an inline `mod <name> { ... }` or an
-# external `mod <name>;` declaration (whose body lives in another file,
-# which is scanned on its own).
-RUST_TEST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+")
+# A test module is `#[cfg(test)]` on its own line, optionally followed by
+# more attribute lines, then `mod <name>`: either an inline
+# `mod <name> { ... }` or an external `mod <name>;` declaration.
+RUST_TEST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)")
+RUST_EXTERNAL_MOD_RE = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
+)
+RUST_PATH_ATTR_RE = re.compile(r"#\[\s*path\b")
 
 
-def starts_test_module(code: str, next_code: str | None) -> bool:
-    return code.strip() == "#[cfg(test)]" and bool(
-        next_code is not None and RUST_TEST_MOD_RE.match(next_code)
-    )
+def test_module_line(lines: list[str], i: int) -> int | None:
+    """If masked line `i` is `#[cfg(test)]` and, after any further
+    attribute lines, a `mod <name>` line follows, return that line's index."""
+    if lines[i].strip() != "#[cfg(test)]":
+        return None
+    j = i + 1
+    while j < len(lines):
+        t = lines[j].strip()
+        if t.startswith("#[") and t.endswith("]"):
+            j += 1
+            continue
+        return j if RUST_TEST_MOD_RE.match(lines[j]) else None
+    return None
 
 
 def test_module_spans(code: str) -> list[tuple[int, int]]:
@@ -215,12 +227,14 @@ def test_module_spans(code: str) -> list[tuple[int, int]]:
         offsets.append(offsets[-1] + len(ln) + 1)
     i = 0
     while i < len(lines):
-        nxt = lines[i + 1] if i + 1 < len(lines) else None
-        if not starts_test_module(lines[i], nxt):
+        k = test_module_line(lines, i)
+        if k is None:
             i += 1
             continue
         start = offsets[i]
-        j = offsets[i + 1] + RUST_TEST_MOD_RE.match(lines[i + 1]).end()
+        m = RUST_TEST_MOD_RE.match(lines[k])
+        assert m is not None
+        j = offsets[k] + m.end()
         end = len(code)  # an unclosed module runs to end of file
         depth = 0
         while j < len(code):
@@ -239,8 +253,109 @@ def test_module_spans(code: str) -> list[tuple[int, int]]:
         spans.append((start, end))
         # Resume on the line holding the closing delimiter so a test
         # module starting right after it is still recognised.
-        i = max(i + 2, code.count("\n", 0, end))
+        i = max(k + 1, code.count("\n", 0, end))
     return spans
+
+
+def _inside_checkout(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(PROJECT_ROOT.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _masked_source(path: Path, cache: dict[Path, str | None]) -> str | None:
+    """Masked text of a Rust file inside the checkout, or None."""
+    if path not in cache:
+        text = None
+        if path.is_file() and _inside_checkout(path):
+            try:
+                text = mask_rust(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                text = None
+        cache[path] = text
+    return cache[path]
+
+
+def _top_level_external_mods(code: str) -> dict[str, list[bool]]:
+    """`mod <name>;` declarations at brace depth 0 of a masked file,
+    mapped to whether each one is `#[cfg(test)]`-gated."""
+    spans = test_module_spans(code)
+    depth_at = []
+    depth = 0
+    for ch in code:
+        depth_at.append(depth)
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+    out: dict[str, list[bool]] = {}
+    for m in RUST_EXTERNAL_MOD_RE.finditer(code):
+        pos = m.start(1)
+        if depth_at[pos] != 0:
+            continue
+        gated = any(s <= pos < e for s, e in spans)
+        out.setdefault(m.group(1), []).append(gated)
+    return out
+
+
+def path_attr_targets(files: list[Path]) -> set[Path]:
+    """Files named by a `#[path = "..."]` attribute in any scanned file.
+    They are always treated as production (never excluded as a test
+    module file), since the attribute can reuse a test file in a
+    production module."""
+    targets: set[Path] = set()
+    for f in files:
+        if not _inside_checkout(f):
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        code = mask_rust(text)
+        for m in RUST_PATH_ATTR_RE.finditer(code):
+            # The masked code blanks the string literal, so read the value
+            # from the raw text at the same offsets: `= "<path>"`.
+            v = re.match(r'\s*=\s*"([^"]*)"', text[m.end():])
+            if v:
+                targets.add((f.parent / v.group(1)).resolve())
+    return targets
+
+
+def is_test_module_file(
+    path: Path,
+    cache: dict[Path, str | None],
+    path_targets: set[Path],
+    depth: int = 0,
+) -> bool:
+    """True when `path` is the file of a module that exists only in the
+    test build: declared by `#[cfg(test)] mod <name>;` (every top-level
+    declaration of that name in the parent is gated), or declared by a
+    parent file that is itself a test module file. Files reused through
+    `#[path]` are never test-only. Anything not recognised is scanned.
+    """
+    if depth > 32 or path.resolve() in path_targets:
+        return False
+    if path.name == "mod.rs":
+        name, base = path.parent.name, path.parent.parent
+    else:
+        name, base = path.stem, path.parent
+    parents = [base / "lib.rs", base / "main.rs", base / "mod.rs", base.parent / (base.name + ".rs")]
+    for parent in parents:
+        if parent == path:
+            continue
+        code = _masked_source(parent, cache)
+        if code is None:
+            continue
+        decls = _top_level_external_mods(code).get(name)
+        if not decls:
+            continue
+        if all(decls):
+            return True
+        if is_test_module_file(parent, cache, path_targets, depth + 1):
+            return True
+    return False
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
@@ -248,12 +363,23 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
 
     Matching runs on the masked source, so `.unwrap()` that appears only
     in comments, doc comments or string literals is not a call and is
-    not flagged; diagnostics quote the original line.
+    not flagged; diagnostics quote the original line. A file that
+    resolves outside the checkout (a symlink) is reported without being
+    read, so CI never prints content from outside the tree.
     """
     violations: list[tuple[Path, int, str]] = []
+    cache: dict[Path, str | None] = {}
+    path_targets = path_attr_targets(files)
     for path in files:
         rel = str(path.relative_to(PROJECT_ROOT))
         if is_excluded_rust(rel):
+            continue
+        if not _inside_checkout(path):
+            violations.append(
+                (path, 0, "symlink resolves outside the checkout; not scanned")
+            )
+            continue
+        if is_test_module_file(path, cache, path_targets):
             continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
