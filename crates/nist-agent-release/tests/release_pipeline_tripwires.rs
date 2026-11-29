@@ -346,3 +346,91 @@ mod build_manifest_expect {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ── time-boxed advisory ignores ─────────────────────────────────────
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `(advisory id, expiry day)` for every deny.toml ignore whose reason
+/// carries `EXPIRES YYYY-MM-DD`. Panics on a malformed date so a typo
+/// cannot silently disable the expiry.
+fn time_boxed_ignores(deny: &str) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for line in deny.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let Some(at) = line.find("EXPIRES ") else {
+            continue;
+        };
+        let id = line
+            .split("id = \"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .unwrap_or_else(|| panic!("EXPIRES outside an ignore entry: {line}"));
+        let date = &line[at + "EXPIRES ".len()..];
+        let parts: Vec<i64> = date
+            .get(..10)
+            .unwrap_or_default()
+            .split('-')
+            .map(|p| p.parse::<i64>().unwrap_or(-1))
+            .collect();
+        assert!(
+            parts.len() == 3 && parts.iter().all(|&p| p > 0) && (1..=12).contains(&parts[1]),
+            "malformed EXPIRES date for {id}: {date}"
+        );
+        out.push((
+            id.to_string(),
+            days_from_civil(parts[0], parts[1], parts[2]),
+        ));
+    }
+    out
+}
+
+/// cargo-deny has no expiry for `ignore` entries, so this enforces the
+/// `EXPIRES YYYY-MM-DD` written in their reasons: once the date passes,
+/// the suite fails until the advisory is fixed or the window is renewed.
+#[test]
+fn time_boxed_advisory_ignores_have_not_expired() {
+    let deny = read_repo_file("deny.toml");
+    let boxed = time_boxed_ignores(&deny);
+    assert!(
+        boxed.iter().any(|(id, _)| id == "RUSTSEC-2026-0387"),
+        "the crypto-bigint ignore must stay time-boxed: {boxed:?}"
+    );
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs() as i64
+        / 86_400;
+    let expired: Vec<&String> = boxed
+        .iter()
+        .filter(|(_, until)| today > *until)
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        expired.is_empty(),
+        "deny.toml ignores past their EXPIRES date: {expired:?}"
+    );
+}
+
+#[test]
+fn expiry_parser_flags_past_dates_and_rejects_typos() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(days_from_civil(2027, 1, 31), 20_849);
+    let deny = r#"ignore = [
+    { id = "RUSTSEC-0000-0001", reason = "x; EXPIRES 2027-01-31" },
+    { id = "RUSTSEC-0000-0002", reason = "no window" },
+]"#;
+    let boxed = time_boxed_ignores(deny);
+    assert_eq!(boxed, vec![("RUSTSEC-0000-0001".to_string(), 20_849)]);
+    let typo = r#"{ id = "RUSTSEC-0000-0003", reason = "EXPIRES 2027-13-01" },"#;
+    assert!(std::panic::catch_unwind(|| time_boxed_ignores(typo)).is_err());
+}
