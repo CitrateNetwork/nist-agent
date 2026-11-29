@@ -185,7 +185,10 @@ fn unwrap_gate_scans_code_after_test_module_on_the_same_line() {
         "#[cfg(test)]\nmod tests { fn t() { Some(1).unwrap(); } } pub fn a(s: &str) -> u32 { s.parse::<u32>().unwrap() }\n#[cfg(test)]\nmod more; pub fn b(s: &str) -> u32 { s.parse::<u32>().unwrap() }\n",
     );
     let (code, log) = run_unwrap_gate(&root);
-    assert_eq!(code, 1, "same-line production unwraps must be flagged; got {code}: {log}");
+    assert_eq!(
+        code, 1,
+        "same-line production unwraps must be flagged; got {code}: {log}"
+    );
     assert!(
         log.contains("crates/demo/src/lib.rs:2:") && log.contains("crates/demo/src/lib.rs:4:"),
         "both same-line production unwraps must be cited: {log}"
@@ -193,6 +196,22 @@ fn unwrap_gate_scans_code_after_test_module_on_the_same_line() {
     assert!(
         log.contains("=== rust: 2 violations ==="),
         "the in-module unwrap must not be flagged: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_cfg_test_attribute_does_not_exempt_the_next_line() {
+    // `#[cfg(test)]` gates only the item it is attached to; a production
+    // item on the same line after it is still production code.
+    let root = unwrap_gate_fixture(
+        "attr-line",
+        "#[cfg(test)]\nconst T: () = (); pub fn a(s: &str) -> u32 { s.parse::<u32>().unwrap() }\n",
+    );
+    assert_flags_only_line(
+        &root,
+        2,
+        "a #[cfg(test)] attribute must not exempt production code on the next line",
     );
     fs::remove_dir_all(&root).expect("clean fixture");
 }
@@ -361,7 +380,8 @@ fn drop_wipe_check_rejects_a_commented_out_wipe() {
         "impl Drop for T {\n    fn drop(&mut self) {\n        // self.0.zeroize();\n    }\n}\n";
     let block_commented =
         "impl Drop for T {\n    fn drop(&mut self) {\n        /* self.0.zeroize(); */\n    }\n}\n";
-    let elsewhere = "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { t.0.zeroize(); }\n";
+    let elsewhere =
+        "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { t.0.zeroize(); }\n";
     assert!(drop_impl_wipes(live, "T", "self.0.zeroize();"));
     assert!(!drop_impl_wipes(line_commented, "T", "self.0.zeroize();"));
     assert!(!drop_impl_wipes(block_commented, "T", "self.0.zeroize();"));

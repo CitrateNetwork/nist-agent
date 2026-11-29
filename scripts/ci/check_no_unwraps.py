@@ -7,6 +7,9 @@ Default behavior (Rust):
     `target/`).
   - Distinguishes `.unwrap()` from `.unwrap_or(...)`, `.unwrap_or_else(...)`,
     `.unwrap_or_default()` — only the bare form is a violation.
+  - Matches on source with comments and literals blanked, and skips
+    exactly the span of each `#[cfg(test)] mod` item (inline body or
+    external `mod name;`); everything after it is scanned.
 
 Adapter friendly:
   - The list of language adapters is read from `.agentile/coverage/
@@ -63,22 +66,18 @@ def is_excluded_rust(rel: str) -> bool:
     return any(p.search(rel) for p in RUST_EXCLUDE_PATTERNS)
 
 
-def is_test_context(code_above: str | None, line: str) -> bool:
-    """Heuristic: lines guarded by `#[cfg(test)]` or inside an explicit
-    test attribute don't count. This is a soft check (the AST-level
-    rule lives in Semgrep) but it cuts the most common false positives.
+def has_allow_pragma(line: str) -> bool:
+    """Explicit pragma for a justified exception: `// allow-unwrap: <reason>`
+    on the same line. The reason is required but not parsed here; code
+    review enforces.
 
-    `code_above` is the previous line with comments and literals blanked
-    (see `mask_rust`), so a commented-out `// #[cfg(test)]` or a string
-    containing it does not exempt the next line.
+    There is deliberately no "`#[cfg(test)]` on the line above" exemption:
+    that attribute gates only the item it is attached to, so a line-based
+    exemption would also cover production code after that item. Test code
+    lives in `#[cfg(test)] mod` items (excluded by span), in `tests/`, or
+    carries this pragma.
     """
-    if code_above and code_above.strip().startswith("#[cfg(test)]"):
-        return True
-    if "// allow-unwrap:" in line:
-        # Explicit pragma for justified exceptions. The reason is required
-        # but not parsed here; code review enforces.
-        return True
-    return False
+    return "// allow-unwrap:" in line
 
 
 def _is_ident_char(c: str) -> bool:
@@ -169,10 +168,10 @@ def mask_rust(text: str) -> str:
     return "".join(out)
 
 
-# An in-file test module is `#[cfg(test)]` directly followed by
-# `mod <name>`: either an inline `mod <name> { ... }` or an external
-# `mod <name>;` declaration (whose body lives in another file, which is
-# scanned on its own).
+# An in-file test module is `#[cfg(test)]` on its own line directly
+# followed by `mod <name>`: either an inline `mod <name> { ... }` or an
+# external `mod <name>;` declaration (whose body lives in another file,
+# which is scanned on its own).
 RUST_TEST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+")
 
 
@@ -182,47 +181,58 @@ def starts_test_module(code: str, next_code: str | None) -> bool:
     )
 
 
-def test_module_lines(code_lines: list[str]) -> set[int]:
-    """0-based line indices that belong to `#[cfg(test)] mod` items.
+def test_module_spans(code: str) -> list[tuple[int, int]]:
+    """Half-open character spans of `code` covered by `#[cfg(test)] mod`
+    items: from the attribute through the matching `}` of an inline
+    module, or through the `;` of an external declaration.
 
-    Only the module itself is excluded: the attribute line, the `mod`
-    line and, for an inline module, every line up to its matching `}`.
-    Scanning resumes on the next line, so production code placed after
-    a test module is still checked. `code_lines` must be masked
-    (`mask_rust`) so braces in literals and comments are not counted.
+    Only the module itself is excluded. Anything after the closing
+    delimiter, including the rest of that line, is production code and
+    is scanned. `code` must be masked (`mask_rust`) so braces and
+    semicolons in literals and comments are not counted.
     """
-    excluded: set[int] = set()
+    spans: list[tuple[int, int]] = []
+    lines = code.split("\n")
+    offsets = [0]
+    for ln in lines:
+        offsets.append(offsets[-1] + len(ln) + 1)
     i = 0
-    total = len(code_lines)
-    while i < total:
-        nxt = code_lines[i + 1] if i + 1 < total else None
-        if not starts_test_module(code_lines[i], nxt):
+    while i < len(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        if not starts_test_module(lines[i], nxt):
             i += 1
             continue
-        excluded.add(i)
-        j = i + 1
+        start = offsets[i]
+        j = offsets[i + 1] + RUST_TEST_MOD_RE.match(lines[i + 1]).end()
+        end = len(code)  # an unclosed module runs to end of file
         depth = 0
-        opened = False
-        end = j
-        while j < total:
-            for ch in code_lines[j]:
-                if not opened and ch == ";":
-                    break  # external `mod name;`: no body in this file
-                if ch == "{":
-                    depth += 1
-                    opened = True
-                elif ch == "}" and opened:
-                    depth -= 1
-            excluded.add(j)
-            end = j
-            if (opened and depth <= 0) or (not opened and ";" in code_lines[j]):
+        while j < len(code):
+            ch = code[j]
+            if depth == 0 and ch == ";":
+                end = j + 1  # external `mod name;`
                 break
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
             j += 1
-        i = end + 1
-    return excluded
+        spans.append((start, end))
+        # Resume on the line holding the closing delimiter so a test
+        # module starting right after it is still recognised.
+        i = max(i + 2, code.count("\n", 0, end))
+    return spans
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
+    """Flag `.unwrap()` calls in production code.
+
+    Matching runs on the masked source, so `.unwrap()` that appears only
+    in comments, doc comments or string literals is not a call and is
+    not flagged; diagnostics quote the original line.
+    """
     violations: list[tuple[Path, int, str]] = []
     for path in files:
         rel = str(path.relative_to(PROJECT_ROOT))
@@ -232,21 +242,21 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Split on "\n" only: mask_rust keeps exactly the "\n" characters,
-        # so both lists line up (str.splitlines would also split on form
-        # feeds or U+2028 inside literals, which masking blanks).
+        code = mask_rust(text)
+        # Split on "\n" only: mask_rust keeps exactly the "\n" characters
+        # (and every other character's position), so raw and masked lines
+        # line up. str.splitlines would also split on form feeds or U+2028
+        # inside literals, which masking blanks.
         lines = text.split("\n")
-        code_lines = mask_rust(text).split("\n")
-        test_lines = test_module_lines(code_lines)
-        for i, line in enumerate(lines):
-            if i in test_lines:
+        spans = test_module_spans(code)
+        for m in RUST_UNWRAP_RE.finditer(code):
+            pos = m.start()
+            if any(s <= pos < e for s, e in spans):
                 continue
-            if not RUST_UNWRAP_RE.search(line):
+            i = code.count("\n", 0, pos)
+            if has_allow_pragma(lines[i]):
                 continue
-            code_above = code_lines[i - 1] if i > 0 else None
-            if is_test_context(code_above, line):
-                continue
-            violations.append((path, i + 1, line.strip()))
+            violations.append((path, i + 1, lines[i].strip()))
     return violations
 
 
