@@ -98,6 +98,13 @@ jobs:
       - name: cargo build
         run: cargo build --workspace --locked
 
+      # The release signer (scripts/release) is a standalone crate with its
+      # own Cargo.lock that path-depends on workspace crates, and the tagged
+      # release runs it with --locked. A workspace dependency change that
+      # leaves that lockfile stale must fail here, not at release time.
+      - name: release signer lockfile is current
+        run: cargo metadata --locked --format-version 1 --manifest-path scripts/release/Cargo.toml > /dev/null
+
   deny:
     name: cargo deny check (Rule 1 supply chain)
     runs-on: ubuntu-latest
