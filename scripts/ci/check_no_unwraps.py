@@ -316,6 +316,10 @@ RUST_BARE_INCLUDE_RE = re.compile(r"\binclude\b(?!\s*!)")
 # `path` at expansion time.
 RUST_ATTR_METAVAR_RE = re.compile(r"#\s*!?\s*\[\s*\$")
 RUST_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s*")
+# A module declared from a macro variable (`mod $n;`) names a file the
+# scan cannot know.
+RUST_MOD_METAVAR_RE = re.compile(r"\bmod\s+\$")
+RUST_PLAIN_PATH_ATTR_RE = re.compile(r"#\s*\[\s*path\s*=")
 CLOSER = {"(": ")", "[": "]", "{": "}"}
 MOD_RS_NAMES = ("lib.rs", "main.rs", "mod.rs")
 
@@ -427,16 +431,13 @@ def _single_literal(text: str, i: int, terminators: str) -> str | None:
     return None
 
 
-def _module_dir(path: Path, mod_dirs: dict[Path, Path]) -> Path:
-    """Directory a file's child modules live in. `mod_dirs` records it for
-    files whose role is known from how they were reached: crate roots and
-    `#[path]` targets are mod-rs to rustc (their own directory), and an
-    `include!`d file continues the including module. Otherwise: its own
-    directory for lib.rs, main.rs, mod.rs and src/bin/*.rs, else
-    `<dir>/<stem>`."""
-    if path in mod_dirs:
-        return mod_dirs[path]
-    if path.name in MOD_RS_NAMES or (
+def default_module_dir(path: Path) -> Path:
+    """Where a file's child modules live when nothing else is known: its
+    own directory for lib.rs, main.rs, mod.rs, build.rs and src/bin/*.rs,
+    else `<dir>/<stem>`. Crate roots, `#[path]` targets (mod-rs to rustc)
+    and `include!`d files (which continue the including module) get their
+    directory from how they are reached instead; see check_rust."""
+    if path.name in MOD_RS_NAMES + ("build.rs",) or (
         path.parent.name == "bin" and path.parent.parent.name == "src"
     ):
         return path.parent
@@ -448,12 +449,13 @@ def _references(
     text: str,
     code: str,
     spans: list[tuple[int, int]],
-    mod_dirs: dict[Path, Path],
+    mod_dir: Path,
 ) -> list[tuple[int, Path | None, str, Path | None]]:
-    """(offset, file or None, problem, module dir) for every file this
-    file's production code pulls in. `file` is None when the reference
-    cannot be resolved (`problem` says why); `module dir` is where the
-    target's own child modules live, when it differs from the default."""
+    """(offset, file or None, problem, child module dir) for every file
+    this file's production code pulls in, when this file's own child
+    modules live in `mod_dir`. `file` is None when the reference cannot be
+    resolved (`problem` says why); `child module dir` is where the
+    target's child modules live."""
     def in_tests(pos: int) -> bool:
         return any(s <= pos < e for s, e in spans)
 
@@ -470,12 +472,14 @@ def _references(
         return cand if (cand.is_file() or cand.is_symlink()) else None
 
     out: list[tuple[int, Path | None, str, Path | None]] = []
-    covered: set[int] = set()  # `mod` keywords that carry a path attribute
+    covered: set[int] = set()  # `mod` keywords with a plain #[path]: no default file
+    optional: set[int] = set()  # `mod` keywords with a cfg_attr path: default may be absent
     # path = "..." inside attributes
     for am in RUST_ATTR_OPEN_RE.finditer(code):
         a_open = am.end() - 1
         a_close = _match_bracket(code, a_open)
         has_path = False
+        plain = bool(RUST_PLAIN_PATH_ATTR_RE.match(code, am.start()))
         for pm in RUST_PATH_KEY_RE.finditer(code, a_open, a_close):
             pos = pm.start()
             if in_tests(pos):
@@ -486,7 +490,7 @@ def _references(
                 out.append((pos, None, "path = is not a single string literal", None))
                 continue
             names = nest(pos)
-            base = path.parent if not names else _module_dir(path, mod_dirs).joinpath(*names)
+            base = path.parent if not names else mod_dir.joinpath(*names)
             target = existing(base / value)
             out.append(
                 (
@@ -512,7 +516,9 @@ def _references(
                     continue
                 break
             if code.startswith("mod", j):
-                covered.add(j)
+                # Only a plain #[path] replaces the default file; a
+                # cfg_attr path may not apply, so the default still counts.
+                (covered if plain else optional).add(j)
     # include!(...)
     for im in RUST_INCLUDE_RE.finditer(code):
         pos = im.start()
@@ -528,7 +534,7 @@ def _references(
                 pos,
                 target,
                 "" if target else f"include! target {value!r} not found",
-                _module_dir(path, mod_dirs).joinpath(*nest(pos)),  # continues this module
+                mod_dir.joinpath(*nest(pos)),  # continues this module
             )
         )
     for um in RUST_USE_INCLUDE_RE.finditer(code):
@@ -542,6 +548,9 @@ def _references(
     for vm in RUST_ATTR_METAVAR_RE.finditer(code):
         if not in_tests(vm.start()):
             out.append((vm.start(), None, "attribute key from a macro variable", None))
+    for mm in RUST_MOD_METAVAR_RE.finditer(code):
+        if not in_tests(mm.start()):
+            out.append((mm.start(), None, "module declared from a macro variable", None))
     # mod name;  (default module file locations; a declaration whose file
     # the gate cannot find fails closed, since cargo could not build it
     # either unless the gate's lookup is wrong)
@@ -549,21 +558,22 @@ def _references(
         pos = dm.start()
         if in_tests(pos) or pos in covered:
             continue  # test-only, or resolved through its path attribute
-        base = _module_dir(path, mod_dirs).joinpath(*nest(pos))
+        base = mod_dir.joinpath(*nest(pos))
         name = dm.group(1)
         for cand in (base / f"{name}.rs", base / name / "mod.rs"):
             target = existing(cand)
             if target:
-                out.append((pos, target, "", None))
+                out.append((pos, target, "", default_module_dir(target)))
                 break
         else:
-            out.append((pos, None, f"module file for `mod {name};` not found", None))
+            if pos not in optional:
+                out.append((pos, None, f"module file for `mod {name};` not found", None))
     return out
 
 
 def _toml_target_paths(text: str) -> list[str] | None:
-    """`path` values of the [lib] and [[bin]] targets in a Cargo.toml, or
-    None when the file does not parse."""
+    """`path` values of the [lib] and [[bin]] targets (and package.build)
+    in a Cargo.toml, or None when the file does not parse."""
     try:
         import tomllib
     except ImportError:  # Python < 3.11
@@ -573,6 +583,9 @@ def _toml_target_paths(text: str) -> list[str] | None:
     except tomllib.TOMLDecodeError:
         return None
     out: list[str] = []
+    package = data.get("package")
+    if isinstance(package, dict) and isinstance(package.get("build"), str):
+        out.append(package["build"])
     lib = data.get("lib")
     if isinstance(lib, dict) and isinstance(lib.get("path"), str):
         out.append(lib["path"])
@@ -608,6 +621,9 @@ def cargo_target_roots() -> set[Path]:
             paths = [v for v in CARGO_PATH_RE.findall(text) if v.endswith(".rs")]
         for v in paths:
             roots.add(Path(os.path.abspath(toml.parent / v)))
+        build = toml.parent / "build.rs"
+        if build.is_file():
+            roots.add(Path(os.path.abspath(build)))
     return roots
 
 
@@ -624,54 +640,103 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     the scan roots (file or directory, wherever it points) is reported as
     a violation without being read: CI never prints content from outside
     the tree, and no code hides behind a link the walk does not follow.
+
+    Two passes. The first walks every reachable file repeatedly until the
+    set of module directories each file is compiled with stops changing
+    (a file reached through `#[path]` is mod-rs; one reached twice can
+    have two), so the result does not depend on the order files are met.
+    The second walks again with those directories, following references,
+    reporting unresolved ones and scanning each file once.
     """
-    violations: list[tuple[Path, int, str]] = []
     roots = cargo_target_roots()
-    mod_dirs: dict[Path, Path] = {r: r.parent for r in roots}  # crate roots are mod-rs
-    queue = [Path(os.path.abspath(f)) for f in files]
-    done: set[Path] = set()  # scanned or reported; each file at most once
-    # Files pulled in by production code, and Cargo target roots: scanned
-    # even under a name or directory the exclusions would otherwise skip.
-    forced: set[Path] = set()
+    root_dirs = {r: {r.parent} for r in roots}  # crate roots are mod-rs
+    initial = [Path(os.path.abspath(f)) for f in files]
     if FULL_SCAN:
-        forced |= roots
-        queue.extend(sorted(roots))
-    while queue:
-        path = queue.pop(0)
-        if path in done:
-            continue
-        if _symlink_component(path):
-            done.add(path)
-            violations.append((path, 0, "symlink or outside the checkout; not read"))
-            continue
-        rel = Path(os.path.abspath(path)).relative_to(
-            Path(os.path.abspath(PROJECT_ROOT))
-        ).as_posix()
-        if path not in forced and is_excluded_rust(rel):
-            continue  # not marked done: a later reference can force it
-        done.add(path)
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        comments: list[tuple[int, int]] = []
-        code = mask_rust(text, comments)
-        spans = test_module_spans(code)
-        # Files this production code pulls in are compiled into the crate
-        # too (see _references): scan them, and report what cannot be
-        # resolved.
-        for pos, ref, problem, child_dir in _references(path, text, code, spans, mod_dirs):
-            if ref is None:
-                i = code.count("\n", 0, pos)
-                violations.append(
-                    (path, i + 1, f"unresolved file reference ({problem}); fails closed")
-                )
+        initial += sorted(roots)
+    cache: dict[Path, tuple[str, str, list[tuple[int, int]], list] | None] = {}
+
+    def load(path: Path):
+        if path not in cache:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cache[path] = None
+            else:
+                comments: list[tuple[int, int]] = []
+                code = mask_rust(text, comments)
+                cache[path] = (text, code, comments, test_module_spans(code))
+        return cache[path]
+
+    def walk(dirs: dict[Path, set[Path]], visit_ref, visit_file) -> None:
+        forced: set[Path] = set(roots) if FULL_SCAN else set()
+        done: set[Path] = set()
+        queue = list(initial)
+        while queue:
+            path = queue.pop(0)
+            if path in done:
                 continue
-            forced.add(ref)
-            if child_dir is not None:
-                mod_dirs.setdefault(ref, child_dir)
-            if ref not in done:
-                queue.append(ref)
+            if _symlink_component(path):
+                done.add(path)
+                visit_file(path, None)
+                continue
+            rel = Path(os.path.abspath(path)).relative_to(
+                Path(os.path.abspath(PROJECT_ROOT))
+            ).as_posix()
+            if path not in forced and is_excluded_rust(rel):
+                continue  # not marked done: a later reference can force it
+            done.add(path)
+            parsed = load(path)
+            if parsed is None:
+                continue
+            text, code, _comments, spans = parsed
+            for d in sorted(dirs.get(path) or {default_module_dir(path)}):
+                for ref in _references(path, text, code, spans, d):
+                    target = visit_ref(path, code, ref)
+                    if target is not None:
+                        forced.add(target)
+                        if target not in done:
+                            queue.append(target)
+            visit_file(path, parsed)
+
+    # Pass 1: module directories to a fixpoint.
+    dirs: dict[Path, set[Path]] = {k: set(v) for k, v in root_dirs.items()}
+    for _ in range(64):
+        changed = False
+
+        def learn(_path, _code, ref):
+            nonlocal changed
+            _pos, target, _problem, child_dir = ref
+            if target is not None and child_dir is not None:
+                known = dirs.setdefault(target, set())
+                if child_dir not in known:
+                    known.add(child_dir)
+                    changed = True
+            return target
+
+        walk(dirs, learn, lambda _p, _parsed: None)
+        if not changed:
+            break
+
+    # Pass 2: report and scan.
+    violations: list[tuple[Path, int, str]] = []
+    seen_problems: set[tuple[Path, int, str]] = set()
+
+    def report(path, code, ref):
+        pos, target, problem, _child = ref
+        if target is None:
+            key = (path, code.count("\n", 0, pos) + 1, problem)
+            if key not in seen_problems:
+                seen_problems.add(key)
+                violations.append(
+                    (path, key[1], f"unresolved file reference ({problem}); fails closed")
+                )
+        return target
+
+    def scan(path, parsed):
+        if parsed is None:
+            violations.append((path, 0, "symlink or outside the checkout; not read"))
+            return
+        text, code, comments, spans = parsed
         # Split on "\n" only: mask_rust keeps exactly the "\n" characters
         # (and every other character's position), so raw and masked lines
         # line up. str.splitlines would also split on form feeds or U+2028
@@ -688,6 +753,8 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
             if has_allow_pragma(text, line_starts[i], line_starts[i + 1], comments):
                 continue
             violations.append((path, i + 1, lines[i].strip()))
+
+    walk(dirs, report, scan)
     return violations
 
 
