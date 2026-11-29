@@ -786,6 +786,50 @@ fn unwrap_gate_scans_path_dependencies() {
 }
 
 #[test]
+fn unwrap_gate_scans_patch_and_replace_overrides_and_test_folder_deps() {
+    let bad = "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n";
+    for (root_extra, demo_dep, crate_dir) in [
+        ("[patch.crates-io]\nx = { path = \"libs/x\" }\n", "", "libs/x"),
+        ("[patch.\"https://example.invalid/r\"]\nx = { path = \"libs/x\" }\n", "", "libs/x"),
+        ("[replace]\n\"x:1.0.0\" = { path = \"libs/x\" }\n", "", "libs/x"),
+        // A path dependency under a tests/ folder with the default crate root.
+        ("", "x = { path = \"../../tests/support\" }\n", "tests/support"),
+    ] {
+        let root = unwrap_gate_fixture("patch", "pub fn one() -> u32 {\n    1\n}\n");
+        write_fixture_file(
+            &root,
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"crates/demo\"]\n\n{root_extra}"),
+        );
+        write_fixture_file(
+            &root,
+            "crates/demo/Cargo.toml",
+            &format!("[package]\nname = \"demo\"\n\n[dependencies]\n{demo_dep}"),
+        );
+        write_fixture_file(&root, &format!("{crate_dir}/Cargo.toml"), "[package]\nname = \"x\"\n");
+        write_fixture_file(&root, &format!("{crate_dir}/src/lib.rs"), bad);
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(code, 1, "{root_extra}{demo_dep}: {crate_dir} must be scanned; got {code}: {log}");
+        assert!(log.contains(&format!("{crate_dir}/src/lib.rs:2:")), "{log}");
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+}
+
+#[test]
+fn unwrap_gate_fails_closed_on_cargo_config_path_overrides() {
+    for config in [
+        "[patch.crates-io]\nx = { path = \"libs/x\" }\n",
+        "paths = [\"libs/x\"]\n",
+    ] {
+        let root = unwrap_gate_fixture("cfg-patch", "pub fn one() -> u32 {\n    1\n}\n");
+        write_fixture_file(&root, ".cargo/config.toml", config);
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(code, 1, "{config}: must fail closed; got {code}: {log}");
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+}
+
+#[test]
 fn unwrap_gate_fails_closed_on_a_path_dependency_outside_the_checkout() {
     for dep in [
         "x = { path = \"../../../outside\" }",
