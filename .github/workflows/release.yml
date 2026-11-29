@@ -326,6 +326,14 @@ jobs:
             nist-agent-builder:${{ steps.tag.outputs.tag }} \
             cargo audit > release-staging/sbom/cargo-audit.txt
           cat release-staging/sbom/cargo-audit.txt
+          # The signer runs from its own lockfile with the signing key, so
+          # its graph is audited too (same .cargo/audit.toml ignores).
+          docker run --rm \
+            -v "$PWD":/work -w /work \
+            -v "$HOME/.ssh":/host-ssh:ro \
+            nist-agent-builder:${{ steps.tag.outputs.tag }} \
+            cargo audit --file scripts/release/Cargo.lock > release-staging/sbom/cargo-audit-signer.txt
+          cat release-staging/sbom/cargo-audit-signer.txt
 
       - name: SBOM (CycloneDX)
         # cargo-cyclonedx is pre-cached in Dockerfile.builder — no

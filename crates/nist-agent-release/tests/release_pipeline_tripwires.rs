@@ -505,6 +505,24 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
             );
         }
     }
+    // A window on a comment-only line inside the ignore array cannot be
+    // tied to an entry, whatever it names.
+    let mut in_array = false;
+    for line in text.lines() {
+        let value = toml_value_part(line).trim();
+        if !in_array && value.starts_with("ignore") && value.contains('[') {
+            in_array = !value.contains(']');
+            continue;
+        }
+        if in_array {
+            if value.is_empty() && line.contains("EXPIRES ") {
+                panic!("an EXPIRES on its own comment line inside the ignore array: {line}");
+            }
+            if value.contains(']') {
+                in_array = false;
+            }
+        }
+    }
     // A window written anywhere else for an ignored id (a preceding
     // comment line, another entry's comment) cannot be tied to its entry.
     for line in text.lines() {
