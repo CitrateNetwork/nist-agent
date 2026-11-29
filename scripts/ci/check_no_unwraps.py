@@ -309,6 +309,13 @@ RUST_MOD_DECL_RE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*;")
 # A `use` that names the `include` macro (e.g. `use std::include as g;`)
 # lets it be invoked under another name the scan cannot follow.
 RUST_USE_INCLUDE_RE = re.compile(r"\buse\b[^;]*\binclude\b")
+# `include` named without being invoked (passed to a macro as an ident,
+# re-exported, aliased): the scan cannot follow where it ends up.
+RUST_BARE_INCLUDE_RE = re.compile(r"\binclude\b(?!\s*!)")
+# An attribute whose key is a macro variable (`#[$k = "..."]`) can become
+# `path` at expansion time.
+RUST_ATTR_METAVAR_RE = re.compile(r"#\s*!?\s*\[\s*\$")
+RUST_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s*")
 CLOSER = {"(": ")", "[": "]", "{": "}"}
 MOD_RS_NAMES = ("lib.rs", "main.rs", "mod.rs")
 
@@ -420,14 +427,17 @@ def _single_literal(text: str, i: int, terminators: str) -> str | None:
     return None
 
 
-def _module_dir(path: Path, roots: set[Path]) -> Path:
-    """Directory a file's child modules live in: its own directory for
-    mod-rs files (lib.rs, main.rs, mod.rs, any crate root such as
-    src/bin/*.rs or a Cargo target path), else `<dir>/<stem>`."""
-    if (
-        path.name in MOD_RS_NAMES
-        or path in roots
-        or (path.parent.name == "bin" and path.parent.parent.name == "src")
+def _module_dir(path: Path, mod_dirs: dict[Path, Path]) -> Path:
+    """Directory a file's child modules live in. `mod_dirs` records it for
+    files whose role is known from how they were reached: crate roots and
+    `#[path]` targets are mod-rs to rustc (their own directory), and an
+    `include!`d file continues the including module. Otherwise: its own
+    directory for lib.rs, main.rs, mod.rs and src/bin/*.rs, else
+    `<dir>/<stem>`."""
+    if path in mod_dirs:
+        return mod_dirs[path]
+    if path.name in MOD_RS_NAMES or (
+        path.parent.name == "bin" and path.parent.parent.name == "src"
     ):
         return path.parent
     return path.parent / path.stem
@@ -438,11 +448,12 @@ def _references(
     text: str,
     code: str,
     spans: list[tuple[int, int]],
-    roots: set[Path],
-) -> list[tuple[int, Path | None, str]]:
-    """(offset, file or None, problem) for every file this file's
-    production code pulls in. `file` is None when the reference cannot be
-    resolved; `problem` then says why."""
+    mod_dirs: dict[Path, Path],
+) -> list[tuple[int, Path | None, str, Path | None]]:
+    """(offset, file or None, problem, module dir) for every file this
+    file's production code pulls in. `file` is None when the reference
+    cannot be resolved (`problem` says why); `module dir` is where the
+    target's own child modules live, when it differs from the default."""
     def in_tests(pos: int) -> bool:
         return any(s <= pos < e for s, e in spans)
 
@@ -458,23 +469,50 @@ def _references(
         cand = Path(os.path.abspath(cand))
         return cand if (cand.is_file() or cand.is_symlink()) else None
 
-    out: list[tuple[int, Path | None, str]] = []
+    out: list[tuple[int, Path | None, str, Path | None]] = []
+    covered: set[int] = set()  # `mod` keywords that carry a path attribute
     # path = "..." inside attributes
     for am in RUST_ATTR_OPEN_RE.finditer(code):
         a_open = am.end() - 1
         a_close = _match_bracket(code, a_open)
+        has_path = False
         for pm in RUST_PATH_KEY_RE.finditer(code, a_open, a_close):
             pos = pm.start()
             if in_tests(pos):
                 continue
+            has_path = True
             value = _single_literal(text, pm.end(), "],)")
             if value is None:
-                out.append((pos, None, "path = is not a single string literal"))
+                out.append((pos, None, "path = is not a single string literal", None))
                 continue
             names = nest(pos)
-            base = path.parent if not names else _module_dir(path, roots).joinpath(*names)
+            base = path.parent if not names else _module_dir(path, mod_dirs).joinpath(*names)
             target = existing(base / value)
-            out.append((pos, target, "" if target else f"path target {value!r} not found"))
+            out.append(
+                (
+                    pos,
+                    target,
+                    "" if target else f"path target {value!r} not found",
+                    target.parent if target else None,  # mod-rs to rustc
+                )
+            )
+        if has_path:
+            # The item this attribute run applies to: skip further
+            # attributes and a visibility to reach a `mod` keyword.
+            j = a_close + 1
+            while True:
+                while j < len(code) and code[j].isspace():
+                    j += 1
+                if RUST_ATTR_OPEN_RE.match(code, j):
+                    j = _match_bracket(code, RUST_ATTR_OPEN_RE.match(code, j).end() - 1) + 1
+                    continue
+                vm = RUST_VIS_RE.match(code, j)
+                if vm and vm.end() > j:
+                    j = vm.end()
+                    continue
+                break
+            if code.startswith("mod", j):
+                covered.add(j)
     # include!(...)
     for im in RUST_INCLUDE_RE.finditer(code):
         pos = im.start()
@@ -482,37 +520,76 @@ def _references(
             continue
         value = _single_literal(text, im.end(), CLOSER[im.group(1)])
         if value is None:
-            out.append((pos, None, "include! argument is not a single string literal"))
+            out.append((pos, None, "include! argument is not a single string literal", None))
             continue
         target = existing(path.parent / value)
-        out.append((pos, target, "" if target else f"include! target {value!r} not found"))
+        out.append(
+            (
+                pos,
+                target,
+                "" if target else f"include! target {value!r} not found",
+                _module_dir(path, mod_dirs).joinpath(*nest(pos)),  # continues this module
+            )
+        )
     for um in RUST_USE_INCLUDE_RE.finditer(code):
         if not in_tests(um.start()):
-            out.append((um.start(), None, "use of the include macro under another name"))
-    # mod name;  (default module file locations; a missing one is not an
-    # error: cargo would refuse to build, or a #[path] above names it)
+            out.append((um.start(), None, "use of the include macro under another name", None))
+    for bm in RUST_BARE_INCLUDE_RE.finditer(code):
+        if not in_tests(bm.start()) and not RUST_USE_INCLUDE_RE.search(
+            code[code.rfind(";", 0, bm.start()) + 1 : bm.end()]
+        ):
+            out.append((bm.start(), None, "include named without being invoked", None))
+    for vm in RUST_ATTR_METAVAR_RE.finditer(code):
+        if not in_tests(vm.start()):
+            out.append((vm.start(), None, "attribute key from a macro variable", None))
+    # mod name;  (default module file locations; a declaration whose file
+    # the gate cannot find fails closed, since cargo could not build it
+    # either unless the gate's lookup is wrong)
     for dm in RUST_MOD_DECL_RE.finditer(code):
         pos = dm.start()
-        if in_tests(pos):
-            continue
-        base = _module_dir(path, roots).joinpath(*nest(pos))
+        if in_tests(pos) or pos in covered:
+            continue  # test-only, or resolved through its path attribute
+        base = _module_dir(path, mod_dirs).joinpath(*nest(pos))
         name = dm.group(1)
         for cand in (base / f"{name}.rs", base / name / "mod.rs"):
             target = existing(cand)
             if target:
-                out.append((pos, target, ""))
+                out.append((pos, target, "", None))
                 break
+        else:
+            out.append((pos, None, f"module file for `mod {name};` not found", None))
     return out
 
 
-CARGO_TARGET_HEADER_RE = re.compile(r"^\s*\[\[?\s*(lib|bin)\s*\]\]?\s*$")
-CARGO_PATH_RE = re.compile(r"""^\s*path\s*=\s*["']([^"']+)["']""")
+def _toml_target_paths(text: str) -> list[str] | None:
+    """`path` values of the [lib] and [[bin]] targets in a Cargo.toml, or
+    None when the file does not parse."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        return None
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    out: list[str] = []
+    lib = data.get("lib")
+    if isinstance(lib, dict) and isinstance(lib.get("path"), str):
+        out.append(lib["path"])
+    bins = data.get("bin")
+    if isinstance(bins, list):
+        out.extend(b["path"] for b in bins if isinstance(b, dict) and isinstance(b.get("path"), str))
+    return out
+
+
+CARGO_PATH_RE = re.compile(r"""\bpath\s*=\s*["']([^"']+)["']""")
 
 
 def cargo_target_roots() -> set[Path]:
-    """Source files named by `path = ...` in `[lib]` and `[[bin]]`
-    sections of the workspace's Cargo.toml files (crate roots that may sit
-    outside src/ under test-looking names)."""
+    """Source files named by `path` in the [lib] and [[bin]] targets of
+    the workspace's Cargo.toml files (crate roots that may sit outside
+    src/ under test-looking names). A Cargo.toml that does not parse
+    contributes every `path = "..."` .rs value it contains instead."""
     tomls = [PROJECT_ROOT / "Cargo.toml"]
     for d in RUST_PROD_DIRS:
         root = PROJECT_ROOT / d
@@ -525,16 +602,12 @@ def cargo_target_roots() -> set[Path]:
     for toml in tomls:
         if not toml.is_file():
             continue
-        section = None
-        for line in toml.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.lstrip().startswith("["):
-                m = CARGO_TARGET_HEADER_RE.match(line)
-                section = m.group(1) if m else None
-                continue
-            if section:
-                m = CARGO_PATH_RE.match(line)
-                if m:
-                    roots.add(Path(os.path.abspath(toml.parent / m.group(1))))
+        text = toml.read_text(encoding="utf-8", errors="replace")
+        paths = _toml_target_paths(text)
+        if paths is None:
+            paths = [v for v in CARGO_PATH_RE.findall(text) if v.endswith(".rs")]
+        for v in paths:
+            roots.add(Path(os.path.abspath(toml.parent / v)))
     return roots
 
 
@@ -554,6 +627,7 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     """
     violations: list[tuple[Path, int, str]] = []
     roots = cargo_target_roots()
+    mod_dirs: dict[Path, Path] = {r: r.parent for r in roots}  # crate roots are mod-rs
     queue = [Path(os.path.abspath(f)) for f in files]
     done: set[Path] = set()  # scanned or reported; each file at most once
     # Files pulled in by production code, and Cargo target roots: scanned
@@ -586,7 +660,7 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
         # Files this production code pulls in are compiled into the crate
         # too (see _references): scan them, and report what cannot be
         # resolved.
-        for pos, ref, problem in _references(path, text, code, spans, roots):
+        for pos, ref, problem, child_dir in _references(path, text, code, spans, mod_dirs):
             if ref is None:
                 i = code.count("\n", 0, pos)
                 violations.append(
@@ -594,6 +668,8 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
                 )
                 continue
             forced.add(ref)
+            if child_dir is not None:
+                mod_dirs.setdefault(ref, child_dir)
             if ref not in done:
                 queue.append(ref)
         # Split on "\n" only: mask_rust keeps exactly the "\n" characters
