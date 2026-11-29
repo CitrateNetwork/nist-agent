@@ -216,6 +216,53 @@ impl ReleaseManifest {
         Ok(())
     }
 
+    /// [`Self::require_artifact_sha256`], and the entry is the manifest's
+    /// only `kind = "daemon"` entry. `doctor` checks the running
+    /// executable against the daemon entry, so binding only path and hash
+    /// would let another entry be "the daemon".
+    pub fn require_daemon_sha256(
+        &self,
+        path: &str,
+        expected_hex: &str,
+    ) -> Result<(), ReleaseError> {
+        self.require_artifact_sha256(path, expected_hex)?;
+        let daemons: Vec<&str> = self
+            .artifacts
+            .iter()
+            .filter(|a| a.kind == ArtifactKind::Daemon)
+            .map(|a| a.path.as_str())
+            .collect();
+        if daemons != [path] {
+            return Err(ReleaseError::DaemonEntryMismatch {
+                reason: format!(
+                    "expected {path} as the only daemon entry, manifest lists {daemons:?}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Require `version` and `git_rev` to equal the release being signed.
+    pub fn require_release_identity(
+        &self,
+        version: &str,
+        git_rev: &str,
+    ) -> Result<(), ReleaseError> {
+        for (field, found, expected) in [
+            ("version", &self.version, version),
+            ("git_rev", &self.git_rev, git_rev),
+        ] {
+            if found != expected || expected.is_empty() {
+                return Err(ReleaseError::ManifestFieldMismatch {
+                    field,
+                    found: found.clone(),
+                    expected: expected.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Find the `kind = "model"` entry, if any. The harness uses
     /// this to drive the SI-7 hash check before loading the GGUF.
     pub fn model_entry(&self) -> Option<&ArtifactEntry> {
@@ -319,6 +366,68 @@ mod tests {
             matches!(err, ReleaseError::DuplicateArtifact { .. }),
             "{err:?}"
         );
+    }
+
+    // `doctor` checks the running daemon against the manifest's daemon
+    // entry, so binding the path and hash is not enough: the bound entry
+    // must be THE daemon entry.
+    #[test]
+    fn require_daemon_sha256_accepts_the_only_daemon_entry() {
+        sample()
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .expect("the gated binary is the only daemon entry");
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_the_binary_under_another_kind() {
+        let mut m = sample();
+        m.artifacts[0].kind = ArtifactKind::Other;
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::DaemonEntryMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_a_second_daemon_entry() {
+        let mut m = sample();
+        m.artifacts.insert(
+            0,
+            ArtifactEntry {
+                kind: ArtifactKind::Daemon,
+                path: "bin/x".into(),
+                sha256: format!("0x{}", "f".repeat(64)),
+            },
+        );
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::DaemonEntryMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_release_identity_binds_version_and_git_rev() {
+        let m = sample();
+        m.require_release_identity("0.1.0", "deadbeef")
+            .expect("match");
+        for (v, r) in [
+            ("0.0.9", "deadbeef"),
+            ("0.1.0", "cafebabe"),
+            ("", ""),
+            ("0.1.0", ""),
+        ] {
+            let err = m.require_release_identity(v, r).unwrap_err();
+            assert!(
+                matches!(err, ReleaseError::ManifestFieldMismatch { .. }),
+                "{v} {r}: {err:?}"
+            );
+        }
     }
 
     #[test]

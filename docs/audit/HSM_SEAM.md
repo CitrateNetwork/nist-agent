@@ -212,7 +212,9 @@ is the contract; the signer surface is the implementation.
        ./signer-bin/sign-manifest \
          --input manifest/release.manifest.toml \
          --out manifest/release.manifest.toml \
-         --expect "bin/citrate-agent=$GATED_SHA256"
+         --expect-daemon "bin/citrate-agent=$GATED_SHA256" \
+         --expect-version "$GITHUB_REF_NAME" \
+         --expect-git-rev "$GITHUB_SHA"
    ```
 
 8. **Remove the "pre-release / not for production" warning**
