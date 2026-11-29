@@ -320,6 +320,7 @@ RUST_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s*")
 # scan cannot know.
 RUST_MOD_METAVAR_RE = re.compile(r"\bmod\s+\$")
 RUST_PLAIN_PATH_ATTR_RE = re.compile(r"#\s*\[\s*path\s*=")
+RUST_MACRO_RULES_RE = re.compile(r"\bmacro_rules\s*!\s*(?:r#)?\w+\s*([(\[{])")
 CLOSER = {"(": ")", "[": "]", "{": "}"}
 MOD_RS_NAMES = ("lib.rs", "main.rs", "mod.rs")
 
@@ -467,6 +468,18 @@ def _references(
     def nest(pos: int) -> list[str]:
         return [name for o, c, name in sorted(inline) if o < pos < c]
 
+    # A module reference inside a macro_rules! body is resolved where the
+    # macro is invoked, which the scan cannot know: fail closed.
+    macro_bodies = [
+        (m.end() - 1, _match_bracket(code, m.end() - 1))
+        for m in RUST_MACRO_RULES_RE.finditer(code)
+    ]
+
+    def in_macro(pos: int) -> bool:
+        return any(o < pos < c for o, c in macro_bodies)
+
+    MACRO_PROBLEM = "module reference inside a macro_rules! body (resolved at the call site)"
+
     def existing(cand: Path) -> Path | None:
         cand = Path(os.path.abspath(cand))
         return cand if (cand.is_file() or cand.is_symlink()) else None
@@ -485,6 +498,9 @@ def _references(
             if in_tests(pos):
                 continue
             has_path = True
+            if in_macro(pos):
+                out.append((pos, None, MACRO_PROBLEM, None))
+                continue
             value = _single_literal(text, pm.end(), "],)")
             if value is None:
                 out.append((pos, None, "path = is not a single string literal", None))
@@ -524,6 +540,9 @@ def _references(
         pos = im.start()
         if in_tests(pos):
             continue
+        if in_macro(pos):
+            out.append((pos, None, MACRO_PROBLEM, None))
+            continue
         value = _single_literal(text, im.end(), CLOSER[im.group(1)])
         if value is None:
             out.append((pos, None, "include! argument is not a single string literal", None))
@@ -556,8 +575,13 @@ def _references(
     # either unless the gate's lookup is wrong)
     for dm in RUST_MOD_DECL_RE.finditer(code):
         pos = dm.start()
-        if in_tests(pos) or pos in covered:
-            continue  # test-only, or resolved through its path attribute
+        if in_tests(pos):
+            continue
+        if in_macro(pos):
+            out.append((pos, None, MACRO_PROBLEM, None))
+            continue
+        if pos in covered:
+            continue  # resolved through its plain path attribute
         base = mod_dir.joinpath(*nest(pos))
         name = dm.group(1)
         for cand in (base / f"{name}.rs", base / name / "mod.rs"):
@@ -598,11 +622,13 @@ def _toml_target_paths(text: str) -> list[str] | None:
 CARGO_PATH_RE = re.compile(r"""\bpath\s*=\s*["']([^"']+)["']""")
 
 
-def cargo_target_roots() -> set[Path]:
+def cargo_target_roots() -> tuple[set[Path], list[Path]]:
     """Source files named by `path` in the [lib] and [[bin]] targets of
     the workspace's Cargo.toml files (crate roots that may sit outside
     src/ under test-looking names). A Cargo.toml that does not parse
-    contributes every `path = "..."` .rs value it contains instead."""
+    contributes every `path = "..."` .rs value it contains instead. A
+    manifest that is a symlink or lies outside the checkout is never read;
+    it is returned in the second list so the caller can report it."""
     tomls = [PROJECT_ROOT / "Cargo.toml"]
     for d in RUST_PROD_DIRS:
         root = PROJECT_ROOT / d
@@ -612,7 +638,12 @@ def cargo_target_roots() -> set[Path]:
                 if "Cargo.toml" in filenames:
                     tomls.append(Path(dirpath) / "Cargo.toml")
     roots: set[Path] = set()
+    rejected: list[Path] = []
     for toml in tomls:
+        if _symlink_component(toml):
+            if toml.is_symlink() or toml.exists():
+                rejected.append(Path(os.path.abspath(toml)))
+            continue
         if not toml.is_file():
             continue
         text = toml.read_text(encoding="utf-8", errors="replace")
@@ -624,7 +655,7 @@ def cargo_target_roots() -> set[Path]:
         build = toml.parent / "build.rs"
         if build.is_file():
             roots.add(Path(os.path.abspath(build)))
-    return roots
+    return roots, rejected
 
 
 # Set by main(): a full scan also queues the Cargo target roots.
@@ -641,14 +672,15 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     a violation without being read: CI never prints content from outside
     the tree, and no code hides behind a link the walk does not follow.
 
-    Two passes. The first walks every reachable file repeatedly until the
-    set of module directories each file is compiled with stops changing
-    (a file reached through `#[path]` is mod-rs; one reached twice can
-    have two), so the result does not depend on the order files are met.
+    Two passes. The first computes, by worklist, the set of module
+    directories each reachable file is compiled with (a file reached
+    through `#[path]` is mod-rs; one reached twice can have two), so the
+    result does not depend on the order files are met; if that does not
+    settle within a bounded budget the gate fails closed.
     The second walks again with those directories, following references,
     reporting unresolved ones and scanning each file once.
     """
-    roots = cargo_target_roots()
+    roots, rejected_manifests = cargo_target_roots()
     root_dirs = {r: {r.parent} for r in roots}  # crate roots are mod-rs
     initial = [Path(os.path.abspath(f)) for f in files]
     if FULL_SCAN:
@@ -667,6 +699,12 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
                 cache[path] = (text, code, comments, test_module_spans(code))
         return cache[path]
 
+    def scannable(path: Path, forced: set[Path]) -> bool:
+        rel = Path(os.path.abspath(path)).relative_to(
+            Path(os.path.abspath(PROJECT_ROOT))
+        ).as_posix()
+        return path in forced or not is_excluded_rust(rel)
+
     def walk(dirs: dict[Path, set[Path]], visit_ref, visit_file) -> None:
         forced: set[Path] = set(roots) if FULL_SCAN else set()
         done: set[Path] = set()
@@ -679,10 +717,7 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
                 done.add(path)
                 visit_file(path, None)
                 continue
-            rel = Path(os.path.abspath(path)).relative_to(
-                Path(os.path.abspath(PROJECT_ROOT))
-            ).as_posix()
-            if path not in forced and is_excluded_rust(rel):
+            if not scannable(path, forced):
                 continue  # not marked done: a later reference can force it
             done.add(path)
             parsed = load(path)
@@ -698,28 +733,55 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
                             queue.append(target)
             visit_file(path, parsed)
 
-    # Pass 1: module directories to a fixpoint.
+    # Pass 1: the module directories each file is compiled with, by
+    # worklist: a file is (re)processed only for directories not seen yet.
+    # A bounded budget turns runaway growth (e.g. a self-include inside an
+    # inline module, which rustc also rejects) into a reported failure.
     dirs: dict[Path, set[Path]] = {k: set(v) for k, v in root_dirs.items()}
-    for _ in range(64):
-        changed = False
-
-        def learn(_path, _code, ref):
-            nonlocal changed
-            _pos, target, _problem, child_dir = ref
-            if target is not None and child_dir is not None:
-                known = dirs.setdefault(target, set())
-                if child_dir not in known:
-                    known.add(child_dir)
-                    changed = True
-            return target
-
-        walk(dirs, learn, lambda _p, _parsed: None)
-        if not changed:
+    processed: dict[Path, set[Path]] = {}
+    forced1: set[Path] = set(roots) if FULL_SCAN else set()
+    pending = list(initial)
+    budget = 100_000
+    converged = True
+    while pending and converged:
+        path = pending.pop(0)
+        if _symlink_component(path) or not scannable(path, forced1):
+            continue
+        parsed = load(path)
+        if parsed is None:
+            continue
+        text, code, _comments, spans = parsed
+        current = dirs.get(path) or {default_module_dir(path)}
+        if len(current) > 64:
+            converged = False
             break
+        for d in sorted(current - processed.setdefault(path, set())):
+            processed[path].add(d)
+            budget -= 1
+            if budget < 0:
+                converged = False
+                break
+            for _pos, target, _problem, child_dir in _references(path, text, code, spans, d):
+                if target is None:
+                    continue
+                newly_forced = target not in forced1
+                forced1.add(target)
+                known = dirs.setdefault(target, set())
+                if child_dir is not None and child_dir not in known:
+                    known.add(child_dir)
+                    pending.append(target)
+                elif newly_forced or target not in processed:
+                    pending.append(target)
 
     # Pass 2: report and scan.
     violations: list[tuple[Path, int, str]] = []
     seen_problems: set[tuple[Path, int, str]] = set()
+    for manifest in rejected_manifests:
+        violations.append((manifest, 0, "symlink or outside the checkout; not read"))
+    if not converged:
+        violations.append(
+            (PROJECT_ROOT, 0, "module resolution did not converge (runaway include/path chain); fails closed")
+        )
 
     def report(path, code, ref):
         pos, target, problem, _child = ref
