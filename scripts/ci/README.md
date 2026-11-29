@@ -18,6 +18,7 @@
 | `check_tripwire_ratchet.py` | ratchet | Active tripwire count >= baseline | 6 (spirit) |
 | `check_audit_immutability.py` | tripwire | No modifications to existing files under `.agentile/audits/` | 6 |
 | `check_hic_terminology.py` | tripwire | Docs, Gherkin, UI markup, strings, comments and package metadata use HIC (Human In Control), never the retired loop acronym or phrase (see the script docstring). Exceptions only via `.hic-allowlist` (HIC terminology guard, public-claims accuracy) | owner rule |
+| `check_dalek_avx512.py` | tripwire | The RUSTSEC-2026-0620 ignore stays true: curve25519-dalek < 5.1.0 only on 4.x, no nightly/beta toolchain, rustc bootstrap override, forced nightly cfg, AVX-512 backend or feature, or native CPU target in build files; fails after EXPIRES (CI deny job, `--self-test` first) | 1 |
 
 A **tripwire** detects a *class* of issue (the bug exists or it doesn't).
 A **ratchet** measures a number against a stored baseline (the count
