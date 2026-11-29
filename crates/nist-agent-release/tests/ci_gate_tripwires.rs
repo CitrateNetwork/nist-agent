@@ -448,6 +448,11 @@ fn unwrap_gate_path_and_include_fail_closed() {
         ),
         ("missing-path", "#[path = \"../tests/nope.rs\"]\npub mod h;\n", 1),
         (
+            "include-alias",
+            "use std::include as grab;\npub mod h {\n    grab!(\"../tests/h.rs\");\n}\n",
+            1,
+        ),
+        (
             "cfg-attr-concat",
             "#[cfg_attr(all(), path = concat!(\"../tests/\", \"h.rs\"))]\npub mod h;\n",
             1,
