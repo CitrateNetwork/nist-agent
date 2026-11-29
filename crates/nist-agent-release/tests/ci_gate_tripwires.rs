@@ -177,6 +177,41 @@ fn unwrap_gate_test_module_end_ignores_braces_in_strings_and_comments() {
 }
 
 #[test]
+fn unwrap_gate_scans_code_after_test_module_on_the_same_line() {
+    // The test module ends mid-line; the production item that follows on
+    // that line is still production code.
+    let root = unwrap_gate_fixture(
+        "same-line",
+        "#[cfg(test)]\nmod tests { fn t() { Some(1).unwrap(); } } pub fn a(s: &str) -> u32 { s.parse::<u32>().unwrap() }\n#[cfg(test)]\nmod more; pub fn b(s: &str) -> u32 { s.parse::<u32>().unwrap() }\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(code, 1, "same-line production unwraps must be flagged; got {code}: {log}");
+    assert!(
+        log.contains("crates/demo/src/lib.rs:2:") && log.contains("crates/demo/src/lib.rs:4:"),
+        "both same-line production unwraps must be cited: {log}"
+    );
+    assert!(
+        log.contains("=== rust: 2 violations ==="),
+        "the in-module unwrap must not be flagged: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_ignores_unwrap_in_docs_comments_and_strings() {
+    let root = unwrap_gate_fixture(
+        "docs-strings",
+        "//! Crate docs: `opt.unwrap()` is shown here only as text.\n/// ```\n/// let v = Some(1).unwrap();\n/// ```\npub fn hint() -> &'static str {\n    // never call .unwrap() here\n    /* nor .unwrap() here */\n    \"use ? instead of .unwrap()\"\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 0,
+        ".unwrap() inside docs, comments or literals is not a call; got {code}: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_is_clean_on_this_workspace() {
     let out = Command::new("python3")
         .arg(repo_root().join("scripts/ci/check_no_unwraps.py"))
@@ -261,13 +296,74 @@ fn key_and_token_material_stays_on_the_zeroize_path() {
     );
 
     let pairing = read_repo_file("crates/nist-agent-mobile-pairing/src/pairing.rs");
-    let drop_impl = pairing
-        .split("impl Drop for PairingToken")
-        .nth(1)
-        .expect("PairingToken must implement Drop");
-    let body = drop_impl.split("\n}\n").next().unwrap_or_default();
     assert!(
-        body.contains("self.0.zeroize()"),
-        "PairingToken::drop must zeroize the bearer token"
+        drop_impl_wipes(&pairing, "PairingToken", "self.0.zeroize();"),
+        "PairingToken::drop must zeroize the bearer token in executable code"
     );
+}
+
+/// Remove `//` line comments and `/* */` block comments (string literals
+/// are not expected in a `Drop` body; a `//` inside one would only make
+/// this check stricter).
+fn strip_rust_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("//") {
+            rest = r.find('\n').map_or("", |i| &r[i..]);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+        } else {
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// True when `impl Drop for <ty>` exists and its body, with comments
+/// removed and whitespace collapsed, contains the statement `stmt`.
+fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
+    let code = strip_rust_comments(src);
+    let Some(after) = code.split(&format!("impl Drop for {ty}")).nth(1) else {
+        return false;
+    };
+    let Some(open) = after.find('{') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, ch) in after[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return false;
+    };
+    let squash = |s: &str| s.split_whitespace().collect::<String>();
+    squash(&after[open..end]).contains(&squash(stmt))
+}
+
+#[test]
+fn drop_wipe_check_rejects_a_commented_out_wipe() {
+    let live = "impl Drop for T {\n    fn drop(&mut self) {\n        self.0.zeroize();\n    }\n}\n";
+    let line_commented =
+        "impl Drop for T {\n    fn drop(&mut self) {\n        // self.0.zeroize();\n    }\n}\n";
+    let block_commented =
+        "impl Drop for T {\n    fn drop(&mut self) {\n        /* self.0.zeroize(); */\n    }\n}\n";
+    let elsewhere = "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { t.0.zeroize(); }\n";
+    assert!(drop_impl_wipes(live, "T", "self.0.zeroize();"));
+    assert!(!drop_impl_wipes(line_commented, "T", "self.0.zeroize();"));
+    assert!(!drop_impl_wipes(block_commented, "T", "self.0.zeroize();"));
+    assert!(!drop_impl_wipes(elsewhere, "T", "self.0.zeroize();"));
 }
