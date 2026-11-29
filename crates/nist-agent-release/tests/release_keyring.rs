@@ -5,9 +5,10 @@
 //! - every key decodes as a strong Ed25519 key and its `key_id`
 //!   is `release_key_id(public key)`;
 //! - exactly one key is `active`; every other key is `retiring`
-//!   with a `retire_by` date (format and presence are pinned
-//!   here; the date itself is enforced by the retirement PR, not
-//!   by the test clock, so CI never goes red on a calendar day);
+//!   with a `retire_by` date, and the suite goes red once today
+//!   (UTC) is past any `retire_by`, so the retirement PR cannot be
+//!   forgotten (same idea as the EXPIRES dates on advisory
+//!   acceptances);
 //! - the operator doc names every key with its status, so the
 //!   human-readable and machine-readable trust roots cannot drift;
 //! - the keyring as a whole is a valid rotation verifier set.
@@ -156,5 +157,46 @@ fn release_key_id_matches_the_documented_definition() {
         arr.copy_from_slice(&raw);
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&arr).expect("point");
         assert_eq!(release_key_id(&vk), k.key_id);
+    }
+}
+
+/// Today's UTC date as `YYYY-MM-DD` (civil-from-days, H. Hinnant).
+fn today_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs() as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[test]
+fn today_utc_is_an_iso_date() {
+    let t = today_utc();
+    assert!(is_iso_date(&t), "{t}");
+    assert!(t.as_str() >= "2026-11-29", "{t}");
+}
+
+#[test]
+fn no_retiring_key_outlives_its_retire_by_date() {
+    let today = today_utc();
+    for k in &keyring().key {
+        if let Some(date) = k.retire_by.as_deref() {
+            assert!(
+                today.as_str() <= date,
+                "release key {} passed retire_by {date} (today {today}): \
+                 remove it from docs/audit/release-keys.toml and \
+                 RELEASE_PUBKEY.txt (rotation PR 2)",
+                k.key_id
+            );
+        }
     }
 }
