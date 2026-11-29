@@ -769,3 +769,333 @@ ignore = [
     let duplicated = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0017\", # EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0017\",\n]\n";
     assert!(std::panic::catch_unwind(|| audit_ignores(duplicated)).is_err());
 }
+
+// ── signing-key scope ────────────────────────────────────────────────
+
+/// Signing-key isolation for the release workflow. The release signing
+/// key may only be in scope in a job that compiles and runs no
+/// repository or dependency code: no checkout, no cargo / rustc /
+/// docker / compiler / interpreter, and no action other than artifact
+/// transfer. Otherwise a dependency build script or proc macro (or a
+/// step that tampers with the runner first) could read it.
+mod signing_key_scope {
+    /// The secret this check guards.
+    const SIGNING_SECRET: &str = "RELEASE_SIGNING_KEY_HEX";
+
+    /// Commands that compile or execute code from the repository or
+    /// its dependency graph. A job holding the signing key runs none.
+    const EXEC_TOKENS: &[&str] = &[
+        "cargo", "rustc", "rustup", "docker", "podman", "make", "cmake", "cc", "gcc", "clang",
+        "python", "python3", "pip", "pip3", "npm", "npx", "node", "yarn", "go", "java", "mvn",
+        "gradle", "bash", "sh", "source",
+    ];
+
+    /// The only actions a job holding the signing key may use.
+    const ALLOWED_ACTIONS: &[&str] = &["actions/download-artifact@", "actions/upload-artifact@"];
+
+    fn indent(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+
+    fn is_effective(line: &str) -> bool {
+        let t = line.trim_start();
+        !t.is_empty() && !t.starts_with('#')
+    }
+
+    /// True iff `line` puts the signing secret (or every secret) in
+    /// scope. Expression context names are case-insensitive, so the
+    /// match is too.
+    fn references_signing_secret(line: &str) -> bool {
+        if !is_effective(line) {
+            return false;
+        }
+        let l = line.to_ascii_lowercase();
+        let named = format!("secrets.{}", SIGNING_SECRET.to_ascii_lowercase());
+        l.contains(&named)
+            || l.contains("secrets[")
+            || l.contains("tojson(secrets")
+            || l.contains("secrets: inherit")
+    }
+
+    struct Job {
+        name: String,
+        /// Line range of the whole job body.
+        lines: std::ops::Range<usize>,
+        /// Line ranges of each step.
+        steps: Vec<std::ops::Range<usize>>,
+    }
+
+    fn parse_jobs(lines: &[&str]) -> (usize, Vec<Job>) {
+        let jobs_at = lines
+            .iter()
+            .position(|l| l.trim_end() == "jobs:")
+            .expect("workflow has a top-level jobs: key");
+        let mut starts: Vec<usize> = Vec::new();
+        let mut end = lines.len();
+        for (i, l) in lines.iter().enumerate().skip(jobs_at + 1) {
+            if !is_effective(l) {
+                continue;
+            }
+            match indent(l) {
+                0 => {
+                    end = i;
+                    break;
+                }
+                2 if l.trim_end().ends_with(':') => starts.push(i),
+                _ => {}
+            }
+        }
+        let mut jobs = Vec::new();
+        for (k, &s) in starts.iter().enumerate() {
+            let e = starts.get(k + 1).copied().unwrap_or(end);
+            let name = lines[s].trim().trim_end_matches(':').to_string();
+            let mut steps = Vec::new();
+            if let Some(st) = (s..e).find(|&i| lines[i].trim_end() == "    steps:") {
+                let step_indent = (st + 1..e)
+                    .find(|&i| is_effective(lines[i]))
+                    .map(|i| indent(lines[i]))
+                    .unwrap_or(6);
+                let step_starts: Vec<usize> = (st + 1..e)
+                    .filter(|&i| {
+                        is_effective(lines[i])
+                            && indent(lines[i]) == step_indent
+                            && lines[i].trim_start().starts_with("- ")
+                    })
+                    .collect();
+                for (j, &ss) in step_starts.iter().enumerate() {
+                    let se = step_starts.get(j + 1).copied().unwrap_or(e);
+                    steps.push(ss..se);
+                }
+            }
+            jobs.push(Job {
+                name,
+                lines: s..e,
+                steps,
+            });
+        }
+        (jobs_at, jobs)
+    }
+
+    /// Why a step compiles or executes untrusted code, if it does.
+    fn step_exec_reason(lines: &[&str], step: &std::ops::Range<usize>) -> Option<String> {
+        for i in step.clone() {
+            let l = lines[i];
+            if !is_effective(l) {
+                continue;
+            }
+            let t = l.trim_start().trim_start_matches("- ");
+            if let Some(action) = t.strip_prefix("uses:") {
+                let action = action.trim();
+                if !ALLOWED_ACTIONS.iter().any(|a| action.starts_with(a)) {
+                    return Some(format!("line {}: uses {action}", i + 1));
+                }
+            }
+        }
+        for i in step.clone() {
+            let l = lines[i];
+            if !is_effective(l) {
+                continue;
+            }
+            for word in l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+                if EXEC_TOKENS.contains(&word) {
+                    return Some(format!("line {}: runs `{word}`", i + 1));
+                }
+            }
+        }
+        None
+    }
+
+    /// Every way `wf` puts the signing key within reach of code that
+    /// compiles or runs repository / dependency code.
+    pub(super) fn violations(wf: &str) -> Vec<String> {
+        let lines: Vec<&str> = wf.lines().collect();
+        let (jobs_at, jobs) = parse_jobs(&lines);
+        let mut out = Vec::new();
+        for (i, l) in lines.iter().enumerate().take(jobs_at) {
+            if references_signing_secret(l) {
+                out.push(format!(
+                    "line {}: signing secret at workflow scope (every job inherits it)",
+                    i + 1
+                ));
+            }
+        }
+        for job in &jobs {
+            let in_step = |i: usize| job.steps.iter().any(|s| s.contains(&i));
+            let refs: Vec<usize> = job
+                .lines
+                .clone()
+                .filter(|&i| references_signing_secret(lines[i]))
+                .collect();
+            for &i in refs.iter().filter(|&&i| !in_step(i)) {
+                out.push(format!(
+                    "job {}: line {}: signing secret at job scope (every step inherits it)",
+                    job.name,
+                    i + 1
+                ));
+            }
+            let holds_environment = job
+                .lines
+                .clone()
+                .any(|i| lines[i].starts_with("    environment:"));
+            if refs.is_empty() && !holds_environment {
+                continue;
+            }
+            for step in &job.steps {
+                if let Some(why) = step_exec_reason(&lines, step) {
+                    out.push(format!(
+                        "job {}: has the signing key or its environment in scope and \
+                         also compiles / runs code ({why})",
+                        job.name
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// No step that builds or runs code (cargo, docker, compilers,
+/// checkout, third-party actions) may have the release signing key in
+/// scope: not via workflow env, job env, its own env, or a sibling step
+/// of the same job.
+#[test]
+fn signing_key_is_never_in_scope_of_a_build_step() {
+    let wf = release_workflow();
+    let problems = signing_key_scope::violations(&wf);
+    assert!(
+        problems.is_empty(),
+        "release.yml: the release signing key is in scope of code that \
+         compiles or runs repository / dependency code:\n{}",
+        problems.join("\n")
+    );
+    assert!(
+        wf.contains("secrets.RELEASE_SIGNING_KEY_HEX }}"),
+        "release.yml no longer passes the signing key to the signer step"
+    );
+}
+
+#[test]
+fn signing_key_scope_check_catches_each_leak_shape() {
+    let head = "name: x\non: push\n";
+    let clean_sign = "\
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: sign
+        env:
+          RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
+        run: ./signer-bin/sign-manifest --input m.toml
+";
+    assert!(
+        signing_key_scope::violations(&format!("{head}{clean_sign}")).is_empty(),
+        "a signing-only job is clean"
+    );
+
+    // The pre-fix shape: the key on the step that runs cargo.
+    let cargo_step = clean_sign.replace(
+        "run: ./signer-bin/sign-manifest --input m.toml",
+        "run: cargo run --release --locked --bin sign-manifest",
+    );
+    assert!(!signing_key_scope::violations(&format!("{head}{cargo_step}")).is_empty());
+
+    // The key in a docker step (build scripts run inside the container).
+    let docker_step = clean_sign.replace(
+        "run: ./signer-bin/sign-manifest --input m.toml",
+        "run: |\n          docker run --rm -e RELEASE_SIGNING_KEY_HEX img true",
+    );
+    assert!(!signing_key_scope::violations(&format!("{head}{docker_step}")).is_empty());
+
+    // A sibling step in the same job compiles code.
+    let sibling = format!("{clean_sign}      - name: build\n        run: cargo build --locked\n");
+    assert!(!signing_key_scope::violations(&format!("{head}{sibling}")).is_empty());
+
+    // A checkout (repository code on the signing runner).
+    let checkout = clean_sign.replace(
+        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+    );
+    assert!(!signing_key_scope::violations(&format!("{head}{checkout}")).is_empty());
+
+    // Job-level env (every step inherits it), case-insensitive.
+    let job_env = "\
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      K: ${{ secrets.release_signing_key_hex }}
+    steps:
+      - run: echo hi
+";
+    assert!(!signing_key_scope::violations(&format!("{head}{job_env}")).is_empty());
+
+    // Workflow-level env.
+    let wf_env = format!(
+        "{head}env:\n  K: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{}",
+        "jobs:\n  a:\n    steps:\n      - run: echo hi\n"
+    );
+    assert!(!signing_key_scope::violations(&wf_env).is_empty());
+
+    // Dynamic lookups and inheritance put every secret in scope.
+    for dynamic in [
+        "${{ toJSON(secrets) }}",
+        "${{ secrets['RELEASE_SIGNING_KEY_HEX'] }}",
+    ] {
+        let leak = format!(
+            "{head}jobs:\n  build:\n    steps:\n      - env:\n          ALL: {dynamic}\n        run: cargo build --locked\n"
+        );
+        assert!(
+            !signing_key_scope::violations(&leak).is_empty(),
+            "{dynamic} must be caught"
+        );
+    }
+
+    // A compile step inside the `release` environment job is caught even
+    // without a direct reference (the environment's secrets are reachable).
+    let env_job = "\
+jobs:
+  sign:
+    environment: release
+    steps:
+      - run: cargo build --locked
+";
+    assert!(!signing_key_scope::violations(&format!("{head}{env_job}")).is_empty());
+
+    // Comments may mention the secret.
+    let comment = format!(
+        "{head}# secrets.RELEASE_SIGNING_KEY_HEX lives in the release env\njobs:\n  a:\n    steps:\n      - run: cargo build --locked\n"
+    );
+    assert!(signing_key_scope::violations(&comment).is_empty());
+}
+
+/// Every action the release workflow uses is pinned by a full commit
+/// SHA, not a movable tag.
+#[test]
+fn release_actions_are_pinned_by_commit_sha() {
+    let wf = release_workflow();
+    let mut unpinned = Vec::new();
+    for (i, l) in wf.lines().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = t.trim_start_matches("- ").strip_prefix("uses:") else {
+            continue;
+        };
+        let spec = rest.split('#').next().unwrap_or("").trim();
+        let pinned = spec
+            .rsplit_once('@')
+            .map(|(_, r)| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or(false);
+        if !pinned {
+            unpinned.push(format!("release.yml:{}: {spec}", i + 1));
+        }
+    }
+    assert!(
+        unpinned.is_empty(),
+        "unpinned actions:\n{}",
+        unpinned.join("\n")
+    );
+}

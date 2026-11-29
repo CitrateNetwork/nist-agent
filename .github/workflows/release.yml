@@ -12,17 +12,19 @@
 #   4. Produce per-artifact sha256s + SBOM (CycloneDX, via the
 #      cargo-cyclonedx pre-cached in the builder image — no
 #      release-time network install).
-#   5. Sign the release manifest with a soft Ed25519 key from
-#      the `RELEASE_SIGNING_KEY_HEX` secret of the protected
-#      `release` environment (required reviewer, v* tags only;
-#      the signing job runs only on a tag push, never on a
-#      manual dispatch). The HSM swap-
-#      in path is documented at docs/audit/HSM_SEAM.md; this
-#      workflow's signer step is the *seam*. The manifest builder
-#      is passed the gate hash (`--expect`) and refuses to write
-#      a manifest for a binary that doesn't match it.
-#   6. Upload the signed bundle + manifest + SBOM to the GitHub
-#      release.
+#   5. Build the `sign-manifest` signer in the build job, which
+#      has no signing key in scope. The manifest builder is passed
+#      the gate hash (`--expect`) and refuses to write a manifest
+#      for a binary that doesn't match it.
+#   6. `sign` job: on a fresh runner in the protected `release`
+#      environment (required reviewer, v* tags only; never on a
+#      manual dispatch), verify the prebuilt signer's hash and run
+#      it with the soft Ed25519 key from `RELEASE_SIGNING_KEY_HEX`
+#      in that one step's env. It checks out no code and compiles
+#      nothing. The HSM swap-in path is documented at
+#      docs/audit/HSM_SEAM.md; the signer step is the *seam*.
+#   7. `publish` job: upload the signed bundle + manifest + SBOM to
+#      the GitHub release (no signing key in scope).
 #
 # Supply-chain invariants (SECREM-02 WP 7.3, FUA-NIST-AGENT-01..03;
 # pinned by crates/nist-agent-release/tests/release_pipeline_tripwires.rs):
@@ -38,6 +40,10 @@
 #     accepted advisories go in audit config ignores, not soft-fail.
 #   - No release-time `cargo install`: tools are pre-cached in
 #     Dockerfile.builder.
+#   - RELEASE_SIGNING_KEY_HEX is referenced only in the `sign` job,
+#     which runs no checkout, no cargo, no docker and no compiler;
+#     no job that compiles code has it in scope. Every action is
+#     pinned by commit SHA.
 #
 # Soft-key signing in this workflow produces a bundle marked
 # "pre-release / not for production" until the HSM swap-in
@@ -185,30 +191,34 @@ jobs:
           fi
           echo "two-machine reproducibility: OK ($sha_a)"
 
+  # Signing-key isolation: this job compiles and runs workspace code
+  # (tests, clippy, the signer build), so it never has the signing
+  # key in scope. It is not in the `release` environment and none of
+  # its steps reference RELEASE_SIGNING_KEY_HEX. A dependency build
+  # script or proc macro running here cannot read the key, and cannot
+  # tamper with the runner the key is used on (the `sign` job runs on
+  # a fresh runner). Pinned by
+  # crates/nist-agent-release/tests/release_pipeline_tripwires.rs.
   build:
-    name: gate, test, sign
+    name: gate, test, stage
     runs-on: ubuntu-latest
     needs: repro-compare
-    # L6-002: signing runs only in the protected `release` environment, so
-    # RELEASE_SIGNING_KEY_HEX lives there (env-scoped) instead of repo-wide.
-    environment: release
-    # Signing secrets live in the protected `release` environment (required
-    # reviewer, v* tags only). Only a v* tag push runs this job; PR CI and
-    # manual dispatches never reach the environment.
+    # Only a v* tag push runs the release path; PR CI and manual
+    # dispatches never reach the signing job.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
-      contents: write   # upload release assets
-      id-token: write   # reserved for future sigstore / OIDC
-    env:
-      # Presence flag for the signing secret ('true' / 'false', never the
-      # value); the key itself stays in the sign step's env only.
-      HAS_RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' }}
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      gated_sha256: ${{ steps.gate.outputs.gated_sha256 }}
+      signer_sha256: ${{ steps.signer.outputs.signer_sha256 }}
 
     steps:
       - name: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0  # full history for git rev recording
+          persist-credentials: false
 
       # Same pinned-host-key shape as the repro-matrix job above
       # (FUA-NIST-AGENT-02): literal Meta-API host keys, strict
@@ -248,9 +258,11 @@ jobs:
 
       - name: resolve tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF##*/}"
           fi
@@ -326,8 +338,9 @@ jobs:
             nist-agent-builder:${{ steps.tag.outputs.tag }} \
             cargo audit > release-staging/sbom/cargo-audit.txt
           cat release-staging/sbom/cargo-audit.txt
-          # The signer runs from its own lockfile with the signing key, so
-          # its graph is audited too (same .cargo/audit.toml ignores).
+          # The signer is built from its own lockfile and later handles
+          # the signing key, so its graph is audited too (same
+          # .cargo/audit.toml ignores).
           # Reads the committed lockfile only: no deploy keys mounted.
           docker run --rm \
             -v "$PWD":/work -w /work \
@@ -369,24 +382,157 @@ jobs:
             --out release-staging/release.manifest.toml
           cat release-staging/release.manifest.toml | head -40
 
+      # The signer is compiled HERE, in a job that has no signing key in
+      # scope, and handed to the `sign` job as a prebuilt binary. Its
+      # dependency graph (build scripts, proc macros) therefore runs
+      # without access to RELEASE_SIGNING_KEY_HEX. Its lockfile is
+      # audited by the cargo-audit gate above.
+      - name: build release signer (no signing key in scope)
+        id: signer
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD":/work -w /work \
+            -v "$HOME/.ssh":/host-ssh:ro \
+            nist-agent-builder:${{ steps.tag.outputs.tag }} \
+            cargo build --release --locked \
+              --manifest-path scripts/release/Cargo.toml \
+              --bin sign-manifest
+          mkdir -p signer-bin
+          cp scripts/release/target/release/sign-manifest signer-bin/
+          sha=$(sha256sum signer-bin/sign-manifest | awk '{print $1}')
+          echo "signer_sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "sign-manifest sha256: $sha"
+
+      - name: upload release signer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-signer
+          path: signer-bin/sign-manifest
+          if-no-files-found: error
+
+      - name: upload unsigned release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-manifest-unsigned
+          path: release-staging/release.manifest.toml
+          if-no-files-found: error
+
+      - name: upload staged release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-staging
+          path: release-staging/
+          if-no-files-found: error
+
+  # The only job that sees RELEASE_SIGNING_KEY_HEX. It runs on a fresh
+  # runner, checks out no repository code, compiles nothing and runs
+  # no container: it downloads the prebuilt signer and the unsigned
+  # manifest, verifies the signer's hash against the build job's
+  # output, and runs the signer with the key in that one step's env.
+  sign:
+    name: sign release manifest
+    runs-on: ubuntu-latest
+    needs: build
+    # L6-002: RELEASE_SIGNING_KEY_HEX lives in the protected `release`
+    # environment (required reviewer, v* tags only), not repo-wide.
+    environment: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions: {}
+    outputs:
+      has_signing_key: ${{ steps.keyflag.outputs.has_signing_key }}
+    steps:
+      - name: download release signer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-signer
+          path: signer-bin
+
+      - name: download unsigned release manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-manifest-unsigned
+          path: manifest
+
+      - name: verify release signer hash
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ needs.build.outputs.signer_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum signer-bin/sign-manifest | awk '{print $1}')
+          if [ -z "$EXPECTED_SIGNER_SHA256" ] || [ "$got" != "$EXPECTED_SIGNER_SHA256" ]; then
+            echo "::error ::release signer hash mismatch (expected $EXPECTED_SIGNER_SHA256, got $got)"
+            exit 1
+          fi
+          chmod +x signer-bin/sign-manifest
+          echo "release signer verified: $got"
+
+      # Presence flag ('true' / 'false', never the value) for the
+      # publish job, which does not have the secret in scope.
+      - name: record signing key presence
+        id: keyflag
+        env:
+          HAS_RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' }}
+        run: echo "has_signing_key=$HAS_RELEASE_SIGNING_KEY" >> "$GITHUB_OUTPUT"
+
       - name: sign release manifest
         env:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
+          set -euo pipefail
           if [ -z "$RELEASE_SIGNING_KEY_HEX" ]; then
             echo "::warning ::RELEASE_SIGNING_KEY_HEX secret not set; producing UNSIGNED bundle"
             echo "see docs/audit/HSM_SEAM.md for the production signing path"
           fi
-          docker run --rm \
-            -v "$PWD":/work -w /work \
-            -v "$HOME/.ssh":/host-ssh:ro \
-            -e RELEASE_SIGNING_KEY_HEX \
-            nist-agent-builder:${{ steps.tag.outputs.tag }} \
-            cargo run --release --quiet --locked \
-              --manifest-path scripts/release/Cargo.toml \
-              --bin sign-manifest -- \
-              --input release-staging/release.manifest.toml \
-              --out release-staging/release.manifest.toml
+          ./signer-bin/sign-manifest \
+            --input manifest/release.manifest.toml \
+            --out manifest/release.manifest.toml
+
+      - name: upload signed release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-manifest-signed
+          path: manifest/release.manifest.toml
+          if-no-files-found: error
+
+  # Packages and uploads. No signing key in scope (not in the `release`
+  # environment); only this job holds contents: write.
+  publish:
+    name: package and publish
+    runs-on: ubuntu-latest
+    needs: [build, sign]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write   # upload release assets
+    env:
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: download staged release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-staging
+          path: release-staging
+
+      - name: download signed release manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-manifest-signed
+          path: signed-manifest
+
+      # Artifact transfer drops the exec bit, and the staged binary is
+      # re-hashed against the gate before it is packaged.
+      - name: re-verify staged binary against the gate
+        env:
+          GATED_SHA256: ${{ needs.build.outputs.gated_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum release-staging/bin/citrate-agent | awk '{print $1}')
+          if [ -z "$GATED_SHA256" ] || [ "$got" != "$GATED_SHA256" ]; then
+            echo "::error ::staged binary does not match the gated hash (gate=$GATED_SHA256 staged=$got)"
+            exit 1
+          fi
+          chmod +x release-staging/bin/citrate-agent
+          cp signed-manifest/release.manifest.toml release-staging/release.manifest.toml
 
       # Nothing ships unsigned silently: on a v* tag build, fail unless the
       # release signing key was present and the manifest carries a real
@@ -394,6 +540,8 @@ jobs:
       # key is missing).
       - name: require signed manifest (v* tag builds)
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HAS_RELEASE_SIGNING_KEY: ${{ needs.sign.outputs.has_signing_key }}
         run: |
           set -euo pipefail
           if [ "$HAS_RELEASE_SIGNING_KEY" != "true" ]; then
@@ -409,23 +557,23 @@ jobs:
       - name: package tarball
         run: |
           tar -C release-staging -czf \
-            "nist-agent-${{ steps.tag.outputs.tag }}.tar.gz" .
-          sha256sum "nist-agent-${{ steps.tag.outputs.tag }}.tar.gz" \
-            > "nist-agent-${{ steps.tag.outputs.tag }}.tar.gz.sha256"
+            "nist-agent-${RELEASE_TAG}.tar.gz" .
+          sha256sum "nist-agent-${RELEASE_TAG}.tar.gz" \
+            > "nist-agent-${RELEASE_TAG}.tar.gz.sha256"
 
       - name: upload release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: nist-agent ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: nist-agent ${{ needs.build.outputs.tag }}
           draft: true
           prerelease: true   # remove on first stable v1.0.0 tag
           body: |
             Auto-built by .github/workflows/release.yml.
 
             Artifacts:
-            - `nist-agent-${{ steps.tag.outputs.tag }}.tar.gz` — bundle (bin + runbooks + SBOM + manifest)
-            - `nist-agent-${{ steps.tag.outputs.tag }}.tar.gz.sha256` — outer hash
+            - `nist-agent-${{ needs.build.outputs.tag }}.tar.gz` — bundle (bin + runbooks + SBOM + manifest)
+            - `nist-agent-${{ needs.build.outputs.tag }}.tar.gz.sha256` — outer hash
             - `release.manifest.toml` (inside the bundle) — per-artifact sha256 + detached signature
 
             Reproducibility: the shipped `bin/citrate-agent` is the
@@ -433,10 +581,10 @@ jobs:
             both machines before staging; its sha256 is bound into the
             signed manifest.
 
-            Signing posture: **${{ secrets.RELEASE_SIGNING_KEY_HEX != '' && 'soft-key (pre-production)' || 'UNSIGNED (set RELEASE_SIGNING_KEY_HEX secret)' }}**.
+            Signing posture: **${{ needs.sign.outputs.has_signing_key == 'true' && 'soft-key (pre-production)' || 'UNSIGNED (set RELEASE_SIGNING_KEY_HEX secret)' }}**.
             See `docs/audit/HSM_SEAM.md` for the production HSM signing path.
 
             Air-gap install procedure: `docs/audit/AIRGAP_TEST.md`.
           files: |
-            nist-agent-${{ steps.tag.outputs.tag }}.tar.gz
-            nist-agent-${{ steps.tag.outputs.tag }}.tar.gz.sha256
+            nist-agent-${{ needs.build.outputs.tag }}.tar.gz
+            nist-agent-${{ needs.build.outputs.tag }}.tar.gz.sha256
