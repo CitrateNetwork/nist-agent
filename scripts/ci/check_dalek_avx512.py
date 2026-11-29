@@ -84,7 +84,7 @@ REFUSED = [
         r"""\+(?:nightly|beta)\b|rust-toolchain@(?:nightly|beta)|toolchain:\s*["']?(?:nightly|beta)"""
         r"""|RUSTUP_TOOLCHAIN\s*[:=]\s*["']?(?:nightly|beta)|channel\s*=\s*["'](?:nightly|beta)"""
         r"""|default-toolchain[\s=]+["']?(?:nightly|beta)|RUST_VERSION\s*=\s*["']?(?:nightly|beta)"""
-        r"""|rustup\s+(?:run|override\s+set|default|toolchain\s+install|install)\s+(?:--?\S+(?:\s+(?!nightly|beta)[^\s-]\S*)?\s+)*["']?(?:nightly|beta)""")),
+        r"""|rustup\s+(?:run|override\s+set|default|toolchain\s+install|install)\s+(?:-\S*\s+(?:(?!["']?(?:nightly|beta))[^\s-]\S*\s+)?)*["']?(?:nightly|beta)""")),
 ]
 STABLE = re.compile(r"^(?:stable|1\.\d+(?:\.\d+)?)$")
 WORKFLOW_TOOLCHAIN = re.compile(r"""^\s*(?:toolchain|RUSTUP_TOOLCHAIN)\s*:\s*["']?([^"'\s#]+)""")
