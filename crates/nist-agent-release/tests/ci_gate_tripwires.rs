@@ -694,6 +694,59 @@ fn unwrap_gate_does_not_read_a_symlinked_manifest() {
 }
 
 #[test]
+fn unwrap_gate_scans_workspace_members_outside_the_scan_folders() {
+    let root = unwrap_gate_fixture("ws-member", "pub fn one() -> u32 {\n    1\n}\n");
+    write_fixture_file(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/demo\", \"components/*\"]\n",
+    );
+    write_fixture_file(
+        &root,
+        "components/agent/Cargo.toml",
+        "[package]\nname = \"agent\"\n",
+    );
+    write_fixture_file(
+        &root,
+        "components/agent/src/lib.rs",
+        "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "a workspace member must be scanned; got {code}: {log}"
+    );
+    assert!(log.contains("components/agent/src/lib.rs:2:"), "{log}");
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[cfg(unix)]
+#[test]
+fn unwrap_gate_fails_closed_on_a_symlink_before_dotdot_in_a_reference() {
+    // rustc follows `link/..` through the link; the gate must not normalise
+    // the path into a different (clean) file.
+    let root = unwrap_gate_fixture("link-dotdot", "include!(\"../../../ext/link/../h.rs\");\n");
+    let elsewhere = root.with_extension("elsewhere");
+    fs::create_dir_all(elsewhere.join("inner")).expect("mk elsewhere");
+    fs::create_dir_all(root.join("ext")).expect("mk ext");
+    // The link sits outside the scan folders, so only the reference sees it.
+    std::os::unix::fs::symlink(elsewhere.join("inner"), root.join("ext/link")).expect("dir link");
+    write_fixture_file(&root, "ext/h.rs", "pub fn clean() {}\n");
+    fs::write(
+        elsewhere.join("h.rs"),
+        "pub fn f(o: Option<u8>) -> u8 { o.unwrap() }\n",
+    )
+    .expect("write elsewhere");
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "a reference through a symlink must fail closed; got {code}: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+    fs::remove_dir_all(&elsewhere).expect("clean elsewhere");
+}
+
+#[test]
 fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
     // Cargo targets can live outside src/ under test-looking names; the
     // target file and the modules it declares are production code.
@@ -880,14 +933,43 @@ fn tla_tools_jar_is_tag_pinned_and_checksum_verified() {
         "download URL must use the pinned tag"
     );
     let all: Vec<&str> = wf.lines().collect();
-    let sha_idx = all
-        .iter()
-        .position(|l| {
-            !l.trim_start().starts_with('#')
-                && l.contains("${TLA_TOOLS_SHA256}")
-                && l.contains("sha256sum -c")
+    let step_bounds = |i: usize| {
+        let start = (0..=i)
+            .rev()
+            .find(|&k| all[k].trim_start().starts_with("- "))
+            .unwrap_or(0);
+        let end = (i + 1..all.len())
+            .find(|&k| all[k].trim_start().starts_with("- "))
+            .unwrap_or(all.len());
+        (start, end)
+    };
+    // The digest check must run on every path to java, including a cache
+    // hit: so it must sit in a step with no `if:` condition, before the
+    // first step that runs java.
+    let sha_idx = (0..all.len())
+        .find(|&i| {
+            let l = all[i];
+            if l.trim_start().starts_with('#')
+                || !(l.contains("${TLA_TOOLS_SHA256}") && l.contains("sha256sum -c"))
+            {
+                return false;
+            }
+            let (start, end) = step_bounds(i);
+            !all[start..end]
+                .iter()
+                .any(|s| s.trim_start().starts_with("if:"))
         })
-        .expect("the fetched jar must be checked against the pinned digest");
+        .expect("the jar must be checked against the pinned digest in an unconditional step");
+    let first_java = (0..all.len())
+        .find(|&i| {
+            let t = all[i].trim_start();
+            !t.starts_with('#') && t.contains("java ") && t.contains("-jar")
+        })
+        .expect("TLC must be run with java -jar");
+    assert!(
+        sha_idx < first_java,
+        "the digest check must run before java executes the jar"
+    );
     let sha_line = all[sha_idx];
     assert!(
         !sha_line.contains("||"),
@@ -899,17 +981,11 @@ fn tla_tools_jar_is_tag_pinned_and_checksum_verified() {
         .rev()
         .find(|&i| all[i].trim_start().starts_with("run:"))
         .expect("checksum line lives in a run block");
-    let step_idx = (0..run_idx)
-        .rev()
-        .find(|&i| all[i].trim_start().starts_with("- "))
-        .expect("run block lives in a step");
-    let step_end = (sha_idx + 1..all.len())
-        .find(|&i| all[i].trim_start().starts_with("- "))
-        .unwrap_or(all.len());
+    let (step_idx, step_end) = step_bounds(sha_idx);
     let before = &all[run_idx..sha_idx];
     assert!(
         before.iter().any(|l| l.trim() == "set -euo pipefail"),
-        "the download step must run under set -euo pipefail"
+        "the digest step must run under set -euo pipefail"
     );
     assert!(
         !before.iter().any(|l| l.contains("set +e")),
@@ -919,7 +995,7 @@ fn tla_tools_jar_is_tag_pinned_and_checksum_verified() {
         !all[step_idx..step_end]
             .iter()
             .any(|l| l.contains("continue-on-error")),
-        "the download step must not continue on error"
+        "the digest step must not continue on error"
     );
     // The verified file is the one java runs.
     const JAR: &str = "/.local/share/tla2tools.jar";
