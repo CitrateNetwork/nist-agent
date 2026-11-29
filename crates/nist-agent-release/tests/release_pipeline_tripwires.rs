@@ -1513,7 +1513,8 @@ jobs:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
           set -euo pipefail
-          got=$(sha256sum signer-bin/sign-manifest | cut -d' ' -f1)
+          got=$(sha256sum signer-bin/sign-manifest)
+          got=${got%% *}
           if [ \"$got\" != \"x\" ]; then
             echo \"mismatch; got $got\"
             exit 1
@@ -1663,7 +1664,7 @@ fn signing_job_allowlist_closes_review_gaps() {
         )
     };
     let v = |s: &str| signing_key_scope::violations(s);
-    let clean = "got=$(sha256sum signer-bin/sign-manifest | cut -d' ' -f1)";
+    let clean = "got=$(sha256sum signer-bin/sign-manifest)";
     assert!(
         v(&job("", "", clean)).is_empty(),
         "{:?}",
@@ -1819,6 +1820,48 @@ fn signing_job_allowlist_closes_second_round_gaps() {
         "    environment:\n      name: release\n"
     )
     .is_empty());
+}
+
+/// Third review round: ways around "the key only in [ -z ]".
+#[test]
+fn signing_job_allowlist_closes_third_round_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let ok = "set -euo pipefail\n          got=$(sha256sum signer-bin/sign-manifest)\n          got=${got%% *}";
+    assert!(v(&job("", ok)).is_empty(), "{:?}", v(&job("", ok)));
+    for run in [
+        "v=RELEASE_SIGNING_KEY_HEX; echo \"${!v:0:32}\"",
+        "set",
+        "set -x",
+        "set | head -c 40",
+        "cut -c1-32 /proc/self/environ",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
+    // The presence-flag exemption is the exact comparison only.
+    let sneaky = "          K: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' && secrets.RELEASE_SIGNING_KEY_HEX || '' }}\n";
+    assert!(!v(&job(sneaky, "echo \"${K:0:32}\"")).is_empty(), "a key smuggled past the flag exemption");
+    let flag = "          HAS: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' }}\n";
+    assert!(v(&job(flag, "echo \"has=$HAS\" >> \"$GITHUB_OUTPUT\"")).is_empty());
+    // YAML anchors and merge keys.
+    for env in ["          <<: *e\n", "          X: &e y\n", "          Y: *e\n"] {
+        assert!(!v(&job(env, ok)).is_empty(), "must catch YAML alias/anchor: {env}");
+    }
+    // The release environment, however spelled, belongs to release.yml.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    for l in [
+        "    environment: Release\n",
+        "    environment: ${{ 'release' }}\n",
+        "    environment:\n      url: https://x.invalid\n      name: RELEASE\n",
+    ] {
+        assert!(!other(l).is_empty(), "must catch: {l}");
+    }
+    assert!(other("    environment: staging\n").is_empty());
 }
 
 /// Every action the release workflow uses is pinned by a full commit
