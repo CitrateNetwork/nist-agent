@@ -1157,7 +1157,7 @@ mod signing_key_scope {
             let t = l.trim_start().trim_start_matches('-').trim_start();
             if let Some(action) = t.strip_prefix("uses:") {
                 let action = strip_comment(action).trim();
-                if !ALLOWED_ACTIONS.iter().any(|a| action == *a) {
+                if !ALLOWED_ACTIONS.contains(&action) {
                     return Some(format!("line {}: uses {action}", i + 1));
                 }
             }
