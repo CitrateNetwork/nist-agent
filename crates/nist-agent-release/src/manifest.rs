@@ -321,6 +321,43 @@ mod tests {
         );
     }
 
+    // `doctor` checks the running daemon against the manifest's daemon
+    // entry, so binding the path and hash is not enough: the bound entry
+    // must be THE daemon entry.
+    #[test]
+    fn require_daemon_sha256_accepts_the_only_daemon_entry() {
+        sample()
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .expect("the gated binary is the only daemon entry");
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_the_binary_under_another_kind() {
+        let mut m = sample();
+        m.artifacts[0].kind = ArtifactKind::Other;
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, ReleaseError::DaemonEntryMismatch { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_a_second_daemon_entry() {
+        let mut m = sample();
+        m.artifacts.insert(
+            0,
+            ArtifactEntry {
+                kind: ArtifactKind::Daemon,
+                path: "bin/x".into(),
+                sha256: format!("0x{}", "f".repeat(64)),
+            },
+        );
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, ReleaseError::DaemonEntryMismatch { .. }), "{err:?}");
+    }
+
     #[test]
     fn require_artifact_sha256_refuses_a_malformed_expected_hash() {
         for bad in ["", "zz", &"a".repeat(63)] {
