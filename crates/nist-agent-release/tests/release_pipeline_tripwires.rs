@@ -1102,7 +1102,7 @@ mod signing_key_scope {
 
     /// First word of every simple command in `script`, quote-aware.
     /// Errors on constructs the allowlist cannot reason about.
-    fn commands(script: &str) -> Result<Vec<String>, String> {
+    fn commands(script: &str) -> Result<Vec<SimpleCommand>, String> {
         let script = script.replace("\\\n", " ");
         let mut segments: Vec<String> = vec![String::new()];
         let mut quote: Option<char> = None;
@@ -1193,22 +1193,62 @@ mod signing_key_scope {
         }
         let mut out = Vec::new();
         for seg in segments {
+            let mut cmd = SimpleCommand::default();
             let mut words = seg.split_whitespace().peekable();
             while let Some(w) = words.peek() {
-                let assignment = w.split_once('=').is_some_and(|(n, _)| {
+                let assigned = w.split_once('=').map(|(n, _)| n).filter(|n| {
                     !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 });
-                if LEADING_KEYWORDS.contains(w) || assignment {
+                if LEADING_KEYWORDS.contains(w) {
+                    words.next();
+                } else if let Some(name) = assigned {
+                    cmd.assigns.push(name.to_string());
                     words.next();
                 } else {
                     break;
                 }
             }
-            if let Some(w) = words.next() {
-                out.push(w.to_string());
+            cmd.words = words.map(str::to_string).collect();
+            if !cmd.words.is_empty() || !cmd.assigns.is_empty() {
+                out.push(cmd);
             }
         }
         Ok(out)
+    }
+
+    /// One simple command: leading assignments, then its words (the
+    /// command first), after keyword stripping and splitting on every
+    /// separator and grouping character.
+    #[derive(Default)]
+    struct SimpleCommand {
+        assigns: Vec<String>,
+        words: Vec<String>,
+    }
+
+    /// Commands whose arguments are pinned, not only their name.
+    const EXACT_COMMANDS: &[&[&str]] = &[
+        &["set", "-euo", "pipefail"],
+        &["chmod", "+x", "signer-bin/sign-manifest"],
+    ];
+
+    fn simple_command_problem(cmd: &SimpleCommand) -> Option<String> {
+        for name in &cmd.assigns {
+            if let Some(why) = env_name_problem(name) {
+                return Some(format!("{why} (inline)"));
+            }
+        }
+        let first = cmd.words.first()?;
+        if !ALLOWED_COMMANDS.contains(&first.as_str()) {
+            return Some(format!("runs `{first}`"));
+        }
+        let pinned: Vec<&&[&str]> = EXACT_COMMANDS.iter().filter(|e| e[0] == first).collect();
+        if !pinned.is_empty() && !pinned.iter().any(|e| e.iter().eq(cmd.words.iter())) {
+            return Some(format!(
+                "`{}` (only the exact pinned form)",
+                cmd.words.join(" ")
+            ));
+        }
+        None
     }
 
     /// Why a step in a signing job is not allowed, if it is not.
@@ -1270,48 +1310,12 @@ mod signing_key_scope {
             }
         }
         let script = run_script(lines, step)?;
-        // `set` prints every variable when bare; only the strict-mode
-        // form is allowed.
-        for seg in script.split(['\n', ';', '|', '&']) {
-            let seg = seg.trim();
-            let seg = seg
-                .strip_prefix("if ")
-                .or_else(|| seg.strip_prefix("then "))
-                .unwrap_or(seg)
-                .trim();
-            if (seg == "set" || seg.starts_with("set ")) && seg != "set -euo pipefail" {
-                return Some(format!(
-                    "line {}: `{seg}` (only `set -euo pipefail`)",
-                    step.start + 1
-                ));
-            }
-            if (seg == "chmod" || seg.starts_with("chmod "))
-                && seg != "chmod +x signer-bin/sign-manifest"
-            {
-                return Some(format!(
-                    "line {}: `{seg}` (only `chmod +x signer-bin/sign-manifest`)",
-                    step.start + 1
-                ));
-            }
-            // Inline assignments are env too: the same names are banned.
-            for word in seg.split_whitespace() {
-                let Some((name, _)) = word.split_once('=') else {
-                    break;
-                };
-                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    break;
-                }
-                if let Some(why) = env_name_problem(name) {
-                    return Some(format!("line {}: {why} (inline)", step.start + 1));
-                }
-            }
-        }
         match commands(&script) {
             Err(e) => Some(format!("line {}: {e}", step.start + 1)),
             Ok(cmds) => cmds
-                .into_iter()
-                .find(|c| !ALLOWED_COMMANDS.contains(&c.as_str()))
-                .map(|c| format!("line {}: runs `{c}`", step.start + 1)),
+                .iter()
+                .find_map(simple_command_problem)
+                .map(|why| format!("line {}: {why}", step.start + 1)),
         }
     }
 
@@ -2001,6 +2005,18 @@ fn signing_job_allowlist_closes_third_round_gaps() {
         assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
     }
     assert!(v(&job("", "chmod +x signer-bin/sign-manifest")).is_empty());
+    // Every keyword / grouping form reaches the same checks.
+    for run in [
+        "if false; then true; else chmod +x manifest/sha256sum; fi",
+        "if false; then true; elif chmod +x manifest/x; then true; fi",
+        "if false; then true; else PATH=manifest:$PATH; fi",
+        "{ chmod +x manifest/x; }",
+        "{ PATH=manifest:$PATH; }",
+        "! chmod +x manifest/x",
+        "( set )",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
     for l in [
         "    environment: { name: release }\n",
         "    environment: [release]\n",
