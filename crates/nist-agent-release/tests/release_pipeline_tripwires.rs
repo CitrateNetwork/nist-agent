@@ -391,28 +391,60 @@ fn parse_date(s: &str) -> Option<i64> {
         .then(|| days_from_civil(y, m, d))
 }
 
-/// The first `RUSTSEC-YYYY-NNNN` id on a line.
-fn advisory_id(line: &str) -> Option<&str> {
-    let at = line.find("RUSTSEC-")?;
-    let id = line.get(at..at + 17)?;
-    let ok = id.as_bytes()[8..12].iter().all(u8::is_ascii_digit)
-        && id.as_bytes()[12] == b'-'
-        && id.as_bytes()[13..17].iter().all(u8::is_ascii_digit);
-    ok.then_some(id)
+/// Advisory ids written as a whole quoted string (`"RUSTSEC-YYYY-NNNN"`)
+/// on a line: the form both deny.toml (`id = "..."`) and
+/// .cargo/audit.toml (array items) use for an effective ignore. An id
+/// mentioned in prose or an inline comment is not quoted that way.
+fn quoted_ids(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("\"RUSTSEC-") {
+        let cand = &rest[at + 1..];
+        if let Some(id) = cand.get(..17) {
+            let b = id.as_bytes();
+            let ok = b[8..12].iter().all(u8::is_ascii_digit)
+                && b[12] == b'-'
+                && b[13..17].iter().all(u8::is_ascii_digit)
+                && cand.as_bytes().get(17) == Some(&b'"');
+            if ok {
+                out.push(id);
+            }
+        }
+        rest = &rest[at + 1..];
+    }
+    out
 }
 
-/// `(advisory id, expiry day)` for every entry line (not a whole-line
-/// comment) that names an advisory and carries `EXPIRES YYYY-MM-DD`.
-/// Panics on a malformed or impossible date, or an EXPIRES with no
-/// advisory id, so a typo cannot silently move or disable an expiry.
+/// The part of a line before any `#` that starts a TOML comment outside
+/// a quoted string.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_str = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// `(advisory id, expiry day)` for every line that carries an effective
+/// ignore and `EXPIRES YYYY-MM-DD`. Panics when such a line names zero or
+/// several advisories, or the date is malformed or impossible, so a typo
+/// or an ambiguous entry cannot silently move or disable an expiry.
 fn time_boxed_ignores(file: &str) -> Vec<(String, i64)> {
     let mut out = Vec::new();
     for line in file.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let Some(at) = line.find("EXPIRES ") else {
             continue;
         };
-        let id =
-            advisory_id(line).unwrap_or_else(|| panic!("EXPIRES outside an ignore entry: {line}"));
+        let ids = quoted_ids(strip_toml_comment(line));
+        assert!(
+            ids.len() == 1,
+            "an EXPIRES line must name exactly one ignored advisory: {line}"
+        );
+        let id = ids[0];
         let date = line[at + "EXPIRES ".len()..].get(..10).unwrap_or_default();
         let day =
             parse_date(date).unwrap_or_else(|| panic!("malformed EXPIRES date for {id}: {date:?}"));
@@ -421,17 +453,21 @@ fn time_boxed_ignores(file: &str) -> Vec<(String, i64)> {
     out
 }
 
-/// Advisory ids listed (not commented out) in a file's ignore entries.
+/// Advisory ids that are effectively ignored: quoted ids in the TOML
+/// value part of each line (comments, whole-line or inline, excluded).
 fn ignored_ids(file: &str) -> Vec<String> {
     file.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .filter_map(advisory_id)
+        .flat_map(|l| quoted_ids(strip_toml_comment(l)))
         .map(str::to_string)
         .collect()
 }
 
 /// Advisories whose ignore must always be time-boxed while present.
-const MUST_BE_TIME_BOXED: &[&str] = &["RUSTSEC-2026-0387"];
+const MUST_BE_TIME_BOXED: &[&str] = &[
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+];
 
 /// Checks one advisory policy file pair as of `today` (days since epoch);
 /// returns every problem found.
@@ -531,6 +567,19 @@ fn advisory_expiry_policy_catches_expiry_typos_and_drift() {
     // The two gates must agree on the window.
     let later = audit.replace("2027-01-31", "2027-06-30");
     assert!(!advisory_policy_problems(deny, &later, last_day).is_empty());
+    // A second id on the line is still an effective ignore and must be
+    // seen; an id named only in an inline comment is not an ignore.
+    let two = "ignore = [\"RUSTSEC-0000-0009\", \"RUSTSEC-2026-0387\"] # no window\n";
+    assert_eq!(
+        ignored_ids(two),
+        vec!["RUSTSEC-0000-0009", "RUSTSEC-2026-0387"]
+    );
+    assert!(!advisory_policy_problems("ignore = []", two, last_day).is_empty());
+    let comment_only = "ignore = [] # RUSTSEC-2026-0387 was fixed \"RUSTSEC-2026-0387\"\n";
+    assert!(ignored_ids(comment_only).is_empty());
+    // An EXPIRES on a line with two ignores is ambiguous.
+    let ambiguous = "    \"RUSTSEC-0000-0009\", \"RUSTSEC-2026-0387\", # EXPIRES 2027-01-31\n";
+    assert!(std::panic::catch_unwind(|| time_boxed_ignores(ambiguous)).is_err());
     // Typos panic rather than silently extending a window.
     let typo = r#"{ id = "RUSTSEC-0000-0003", reason = "EXPIRES 2027-02-30" },"#;
     assert!(std::panic::catch_unwind(|| time_boxed_ignores(typo)).is_err());
