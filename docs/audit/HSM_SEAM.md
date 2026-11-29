@@ -186,15 +186,18 @@ is the contract; the signer surface is the implementation.
 
 7. **Update `.github/workflows/release.yml`** to use the HSM
    path on the production tag-push. Keep the existing split: the
-   `build` job compiles `sign-manifest` (with `--features
-   hsm-pkcs11`) with no signing credential in scope, and the `sign`
-   job runs the prebuilt, hash-verified binary with the credentials
-   in that one step's env. Never give a step that runs `cargo`,
+   `build-signer` job compiles `sign-manifest` (with `--features
+   hsm-pkcs11`) alone on a clean runner with no signing credential in
+   scope, and the `sign` job verifies the prebuilt binary's hash and
+   runs it, in one step, with the credentials in that step's env. Never give a step that runs `cargo`,
    `docker` or a compiler a signing secret; the
    `signing_key_is_never_in_scope_of_a_build_step` tripwire in
    `crates/nist-agent-release/tests/release_pipeline_tripwires.rs`
-   fails the suite if one does (extend its secret name when adding
-   `PKCS11_PIN`).
+   fails the suite if one does. Every secret other than the two
+   read-only deploy keys is treated as signing material, so
+   `PKCS11_PIN` is covered without a change; the sign job's commands
+   are limited to an allowlist, which the HSM step must fit (or
+   extend in the tripwire, with review).
 
    ```yaml
    # in the `sign` job (environment: release, no checkout, no cargo)
