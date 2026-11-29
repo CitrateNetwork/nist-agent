@@ -63,30 +63,163 @@ def is_excluded_rust(rel: str) -> bool:
     return any(p.search(rel) for p in RUST_EXCLUDE_PATTERNS)
 
 
-def is_test_context(line_above: str | None, line: str) -> bool:
+def is_test_context(code_above: str | None, line: str) -> bool:
     """Heuristic: lines guarded by `#[cfg(test)]` or inside an explicit
-    test attribute don't count. This is a soft check — the AST-level
-    rule lives in Semgrep — but it cuts the most common false positives.
+    test attribute don't count. This is a soft check (the AST-level
+    rule lives in Semgrep) but it cuts the most common false positives.
+
+    `code_above` is the previous line with comments and literals blanked
+    (see `mask_rust`), so a commented-out `// #[cfg(test)]` or a string
+    containing it does not exempt the next line.
     """
-    if line_above and "#[cfg(test)]" in line_above:
+    if code_above and code_above.strip().startswith("#[cfg(test)]"):
         return True
     if "// allow-unwrap:" in line:
         # Explicit pragma for justified exceptions. The reason is required
-        # but not parsed here — code review enforces.
+        # but not parsed here; code review enforces.
         return True
     return False
 
 
-# An in-file test module (`#[cfg(test)]` directly followed by `mod <name>`)
-# ends the production part of a source file, by the convention every crate
-# here follows (tests last).
+def _is_ident_char(c: str) -> bool:
+    return c.isalnum() or c == "_"
+
+
+def _starts_raw_prefix(text: str, i: int) -> bool:
+    """True when the `r` at `i` begins a raw-string prefix (`r`, `br`,
+    `cr`) rather than ending an identifier such as `bar`."""
+    k = i - 1
+    if k >= 0 and text[k] in "bc":
+        k -= 1
+    return k < 0 or not _is_ident_char(text[k])
+
+
+def mask_rust(text: str) -> str:
+    """Return `text` with comments, string literals and char literals
+    replaced by spaces, keeping every newline (so line numbers and the
+    line count are unchanged). Only code tokens such as braces, `mod`
+    and attributes survive, which is what test-module detection needs.
+
+    Handles `//` and nested `/* */` comments, `"..."` (with escapes,
+    multi-line), raw strings `r"..."` / `r#"..."#` (and `b`/`c`
+    prefixes, which are identifier characters before the quote), char
+    literals (`'{'`, `'\\''`, `'\\u{7b}'`) versus lifetimes (`'a`).
+    """
+    out = list(text)
+    n = len(text)
+    i = 0
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+            blank(i, j)
+            i = j
+        elif c == "/" and nxt == "*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif c == "r" and nxt in ('"', "#") and _starts_raw_prefix(text, i):
+            j = i + 1
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes, j = hashes + 1, j + 1
+            if j < n and text[j] == '"':
+                close = '"' + "#" * hashes
+                end = text.find(close, j + 1)
+                end = n if end == -1 else end + len(close)
+                blank(i, end)
+                i = end
+            else:
+                i += 1  # `r#ident` raw identifier, or plain `r`
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            blank(i, j + 1)
+            i = j + 1
+        elif c == "'":
+            if nxt == "\\":
+                j = i + 2
+                while j < n and text[j] != "'" and text[j] != "\n":
+                    j += 2 if text[j] == "\\" else 1
+                blank(i, j + 1)
+                i = j + 1
+            elif i + 2 < n and text[i + 2] == "'" and nxt != "\n":
+                blank(i, i + 3)
+                i += 3
+            else:
+                i += 1  # lifetime or label
+        else:
+            i += 1
+    return "".join(out)
+
+
+# An in-file test module is `#[cfg(test)]` directly followed by
+# `mod <name>`: either an inline `mod <name> { ... }` or an external
+# `mod <name>;` declaration (whose body lives in another file, which is
+# scanned on its own).
 RUST_TEST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+")
 
 
-def starts_test_module(line: str, next_line: str | None) -> bool:
-    return line.strip() == "#[cfg(test)]" and bool(
-        next_line is not None and RUST_TEST_MOD_RE.match(next_line)
+def starts_test_module(code: str, next_code: str | None) -> bool:
+    return code.strip() == "#[cfg(test)]" and bool(
+        next_code is not None and RUST_TEST_MOD_RE.match(next_code)
     )
+
+
+def test_module_lines(code_lines: list[str]) -> set[int]:
+    """0-based line indices that belong to `#[cfg(test)] mod` items.
+
+    Only the module itself is excluded: the attribute line, the `mod`
+    line and, for an inline module, every line up to its matching `}`.
+    Scanning resumes on the next line, so production code placed after
+    a test module is still checked. `code_lines` must be masked
+    (`mask_rust`) so braces in literals and comments are not counted.
+    """
+    excluded: set[int] = set()
+    i = 0
+    total = len(code_lines)
+    while i < total:
+        nxt = code_lines[i + 1] if i + 1 < total else None
+        if not starts_test_module(code_lines[i], nxt):
+            i += 1
+            continue
+        excluded.add(i)
+        j = i + 1
+        depth = 0
+        opened = False
+        end = j
+        while j < total:
+            for ch in code_lines[j]:
+                if not opened and ch == ";":
+                    break  # external `mod name;`: no body in this file
+                if ch == "{":
+                    depth += 1
+                    opened = True
+                elif ch == "}" and opened:
+                    depth -= 1
+            excluded.add(j)
+            end = j
+            if (opened and depth <= 0) or (not opened and ";" in code_lines[j]):
+                break
+            j += 1
+        i = end + 1
+    return excluded
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
@@ -96,16 +229,22 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
         if is_excluded_rust(rel):
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        # Split on "\n" only: mask_rust keeps exactly the "\n" characters,
+        # so both lists line up (str.splitlines would also split on form
+        # feeds or U+2028 inside literals, which masking blanks).
+        lines = text.split("\n")
+        code_lines = mask_rust(text).split("\n")
+        test_lines = test_module_lines(code_lines)
         for i, line in enumerate(lines):
-            if starts_test_module(line, lines[i + 1] if i + 1 < len(lines) else None):
-                break
+            if i in test_lines:
+                continue
             if not RUST_UNWRAP_RE.search(line):
                 continue
-            line_above = lines[i - 1] if i > 0 else None
-            if is_test_context(line_above, line):
+            code_above = code_lines[i - 1] if i > 0 else None
+            if is_test_context(code_above, line):
                 continue
             violations.append((path, i + 1, line.strip()))
     return violations
