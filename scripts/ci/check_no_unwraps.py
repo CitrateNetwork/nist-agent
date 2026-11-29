@@ -579,9 +579,16 @@ def _references(
             out.append((mm.start(), None, "module declared from a macro variable", None))
     for km in RUST_MOD_KEYWORD_RE.finditer(code):
         pos = km.start()
-        if in_tests(pos) or in_macro(pos) or RUST_MOD_WELL_FORMED_RE.match(code, pos):
+        if in_tests(pos):
             continue
-        out.append((pos, None, "`mod` that is not a `mod <name>;` / `mod <name> {` declaration", None))
+        if in_macro(pos):
+            # Inside a macro body only an inline `mod <name> {` is safe;
+            # anything else may become a file module at the call site.
+            if not RUST_INLINE_MOD_RE.match(code, pos):
+                out.append((pos, None, MACRO_PROBLEM, None))
+            continue
+        if not RUST_MOD_WELL_FORMED_RE.match(code, pos):
+            out.append((pos, None, "`mod` that is not a `mod <name>;` / `mod <name> {` declaration", None))
     # mod name;  (default module file locations; a declaration whose file
     # the gate cannot find fails closed, since cargo could not build it
     # either unless the gate's lookup is wrong)
