@@ -35,6 +35,7 @@ this script for projects that want AST-grade enforcement.
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import sys
@@ -487,9 +488,22 @@ def _references(
 
     MACRO_PROBLEM = "module reference inside a macro_rules! body (resolved at the call site)"
 
+    # Candidates whose lexical normalisation names a different file than
+    # the OS resolves (a symlink followed by `..`: rustc follows the link
+    # first, os.path.abspath drops `link/..`).
+    diverged: set[Path] = set()
+
     def existing(cand: Path) -> Path | None:
-        cand = Path(os.path.abspath(cand))
-        return cand if (cand.is_file() or cand.is_symlink()) else None
+        lexical = Path(os.path.abspath(cand))
+        if os.path.realpath(cand) != os.path.realpath(lexical):
+            diverged.add(cand)
+            return None
+        return lexical if (lexical.is_file() or lexical.is_symlink()) else None
+
+    def missing(cand: Path, what: str) -> str:
+        if cand in diverged:
+            return f"{what} resolves through a symlink before `..`"
+        return f"{what} not found"
 
     out: list[tuple[int, Path | None, str, Path | None]] = []
     covered: set[int] = set()  # `mod` keywords with a plain #[path]: no default file
@@ -519,7 +533,7 @@ def _references(
                 (
                     pos,
                     target,
-                    "" if target else f"path target {value!r} not found",
+                    "" if target else missing(base / value, f"path target {value!r}"),
                     target.parent if target else None,  # mod-rs to rustc
                 )
             )
@@ -559,7 +573,7 @@ def _references(
             (
                 pos,
                 target,
-                "" if target else f"include! target {value!r} not found",
+                "" if target else missing(path.parent / value, f"include! target {value!r}"),
                 mod_dir.joinpath(*nest(pos)),  # continues this module
             )
         )
@@ -606,13 +620,17 @@ def _references(
             continue  # resolved through its plain path attribute
         base = mod_dir.joinpath(*nest(pos))
         name = dm.group(1)
-        for cand in (base / f"{name}.rs", base / name / "mod.rs"):
+        cands = (base / f"{name}.rs", base / name / "mod.rs")
+        for cand in cands:
             target = existing(cand)
             if target:
                 out.append((pos, target, "", default_module_dir(target)))
                 break
         else:
-            if pos not in optional:
+            bent = [c for c in cands if c in diverged]
+            if bent:
+                out.append((pos, None, missing(bent[0], f"module file for `mod {name};`"), None))
+            elif pos not in optional:
                 out.append((pos, None, f"module file for `mod {name};` not found", None))
     return out
 
@@ -644,6 +662,66 @@ def _toml_target_paths(text: str) -> list[str] | None:
 CARGO_PATH_RE = re.compile(r"""\bpath\s*=\s*["']([^"']+)["']""")
 
 
+def workspace_members() -> tuple[list[Path], list[str]]:
+    """Member directories named by the root Cargo.toml's
+    `[workspace] members` (globs expanded, `exclude` applied), plus
+    problems that make the member list unknowable. A member can live
+    outside the scan folders (e.g. `components/*`); cargo builds it all
+    the same. A member that is a symlink or lies outside the checkout is
+    returned as is, so the scan reports it without reading it."""
+    manifest = PROJECT_ROOT / "Cargo.toml"
+    if _symlink_component(manifest) or not manifest.is_file():
+        return [], []  # a symlinked root manifest is reported by cargo_target_roots
+    text = manifest.read_text(encoding="utf-8", errors="replace")
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        if "workspace" in text:
+            return [], ["workspace members unreadable (no tomllib); fails closed"]
+        return [], []
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        if "workspace" in text:
+            return [], ["root Cargo.toml does not parse; workspace members unknown; fails closed"]
+        return [], []
+    ws = data.get("workspace")
+    if not isinstance(ws, dict):
+        return [], []
+    members = ws.get("members", [])
+    excludes = ws.get("exclude", [])
+    if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+        return [], ["workspace.members is not a list of strings; fails closed"]
+    if not isinstance(excludes, list):
+        excludes = []
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    excluded = {
+        Path(os.path.abspath(root / e)) for e in excludes if isinstance(e, str)
+    }
+    out: list[Path] = []
+    problems: list[str] = []
+    for pattern in members:
+        if glob.has_magic(pattern):
+            matches = [Path(m) for m in sorted(glob.glob(str(root / pattern)))]
+        else:
+            matches = [root / pattern]
+        for m in matches:
+            unnormalised = m
+            m = Path(os.path.abspath(m))
+            if m in excluded:
+                continue
+            if os.path.realpath(unnormalised) != os.path.realpath(m):
+                problems.append(
+                    f"workspace member {pattern!r} resolves through a symlink before `..`; fails closed"
+                )
+                continue
+            if _symlink_component(m) or m.is_dir():
+                out.append(m)
+            elif not glob.has_magic(pattern):
+                problems.append(f"workspace member {pattern!r} not found; fails closed")
+    return out, problems
+
+
 def cargo_target_roots() -> tuple[set[Path], list[Path]]:
     """Source files named by `path` in the [lib] and [[bin]] targets of
     the workspace's Cargo.toml files (crate roots that may sit outside
@@ -652,13 +730,13 @@ def cargo_target_roots() -> tuple[set[Path], list[Path]]:
     manifest that is a symlink or lies outside the checkout is never read;
     it is returned in the second list so the caller can report it."""
     tomls = [PROJECT_ROOT / "Cargo.toml"]
-    for d in RUST_PROD_DIRS:
-        root = PROJECT_ROOT / d
-        if root.is_dir() and not root.is_symlink():
+    for root in scan_roots():
+        if root.is_dir() and not _symlink_component(root):
             for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
                 dirnames[:] = [n for n in dirnames if n != "target"]
                 if "Cargo.toml" in filenames:
                     tomls.append(Path(dirpath) / "Cargo.toml")
+    tomls = list(dict.fromkeys(Path(os.path.abspath(t)) for t in tomls))
     roots: set[Path] = set()
     rejected: list[Path] = []
     for toml in tomls:
@@ -703,6 +781,7 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     reporting unresolved ones and scanning each file once.
     """
     roots, rejected_manifests = cargo_target_roots()
+    _members, member_problems = workspace_members()
     root_dirs = {r: {r.parent} for r in roots}  # crate roots are mod-rs
     initial = [Path(os.path.abspath(f)) for f in files]
     if FULL_SCAN:
@@ -800,6 +879,8 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     seen_problems: set[tuple[Path, int, str]] = set()
     for manifest in rejected_manifests:
         violations.append((manifest, 0, "symlink or outside the checkout; not read"))
+    for problem in member_problems:
+        violations.append((PROJECT_ROOT / "Cargo.toml", 0, problem))
     if not converged:
         violations.append(
             (PROJECT_ROOT, 0, "module resolution did not converge (runaway include/path chain); fails closed")
@@ -854,10 +935,10 @@ def collect_rust_files(explicit_files: list[str]) -> list[Path]:
             if f.endswith(".rs")
         ]
     out: list[Path] = []
-    for d in RUST_PROD_DIRS:
-        root = PROJECT_ROOT / d
-        if root.is_symlink():
-            out.append(root)
+    for root in scan_roots():
+        if _symlink_component(root):
+            if root.is_symlink() or root.exists():
+                out.append(root)
             continue
         if not root.is_dir():
             continue
@@ -871,7 +952,21 @@ def collect_rust_files(explicit_files: list[str]) -> list[Path]:
                 f = base / name
                 if f.is_symlink() or name.endswith(".rs"):
                     out.append(f)
-    return sorted(out)
+    return sorted(set(out))
+
+
+def scan_roots() -> list[Path]:
+    """Directories a full scan walks: the scan folders plus every
+    workspace member that does not already sit inside one of them."""
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    folders = [root / d for d in RUST_PROD_DIRS]
+    members, _problems = workspace_members()
+    extra = [
+        m
+        for m in members
+        if not any(m == f or f in m.parents for f in folders)
+    ]
+    return folders + sorted(set(extra))
 
 
 ADAPTERS = {
