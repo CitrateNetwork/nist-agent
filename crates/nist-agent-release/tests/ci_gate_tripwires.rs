@@ -402,11 +402,66 @@ fn tla_tools_jar_is_tag_pinned_and_checksum_verified() {
             .any(|l| l.contains("releases/download/${TLA_TOOLS_TAG}/tla2tools.jar")),
         "download URL must use the pinned tag"
     );
+    let all: Vec<&str> = wf.lines().collect();
+    let sha_idx = all
+        .iter()
+        .position(|l| {
+            !l.trim_start().starts_with('#')
+                && l.contains("${TLA_TOOLS_SHA256}")
+                && l.contains("sha256sum -c")
+        })
+        .expect("the fetched jar must be checked against the pinned digest");
+    let sha_line = all[sha_idx];
     assert!(
-        eff.iter()
-            .any(|l| l.contains("${TLA_TOOLS_SHA256}") && l.contains("sha256sum -c")),
-        "the fetched jar must be checked against the pinned digest"
+        !sha_line.contains("||"),
+        "a checksum mismatch must fail the step: {sha_line}"
     );
+    // The check must sit in a fail-fast shell: `set -euo pipefail` in the
+    // same `run:` block, no `set +e` before it, and no continue-on-error.
+    let run_idx = (0..sha_idx)
+        .rev()
+        .find(|&i| all[i].trim_start().starts_with("run:"))
+        .expect("checksum line lives in a run block");
+    let step_idx = (0..run_idx)
+        .rev()
+        .find(|&i| all[i].trim_start().starts_with("- "))
+        .expect("run block lives in a step");
+    let step_end = (sha_idx + 1..all.len())
+        .find(|&i| all[i].trim_start().starts_with("- "))
+        .unwrap_or(all.len());
+    let before = &all[run_idx..sha_idx];
+    assert!(
+        before.iter().any(|l| l.trim() == "set -euo pipefail"),
+        "the download step must run under set -euo pipefail"
+    );
+    assert!(
+        !before.iter().any(|l| l.contains("set +e")),
+        "nothing may disable errexit before the checksum check"
+    );
+    assert!(
+        !all[step_idx..step_end]
+            .iter()
+            .any(|l| l.contains("continue-on-error")),
+        "the download step must not continue on error"
+    );
+    // The verified file is the one java runs.
+    const JAR: &str = "/.local/share/tla2tools.jar";
+    assert!(
+        sha_line.contains(&format!("${{HOME}}{JAR}\""))
+            && sha_line.trim_end().ends_with("| sha256sum -c -"),
+        "the checksum must cover the jar at ~{JAR}: {sha_line}"
+    );
+    let java_lines: Vec<&&str> = eff
+        .iter()
+        .filter(|l| l.contains("java ") && l.contains("-jar"))
+        .collect();
+    assert!(!java_lines.is_empty(), "TLC must be run with java -jar");
+    for l in java_lines {
+        assert!(
+            l.contains(JAR),
+            "java must run the verified jar at ~{JAR}: {l}"
+        );
+    }
 }
 
 // ── zeroize path for key / token material ───────────────────────────
@@ -425,25 +480,25 @@ fn key_and_token_material_stays_on_the_zeroize_path() {
 
     let evm = read_repo_file("crates/nist-agent-chain/src/evm_generic.rs");
     assert!(
-        evm.contains("zeroize::Zeroizing::new(hex::decode(stripped)"),
-        "decoded secp256k1 key bytes must be held in a Zeroizing buffer"
+        code_contains(&evm, "zeroize::Zeroizing::new(hex::decode(stripped)"),
+        "decoded secp256k1 key bytes must be held in a Zeroizing buffer (in code)"
     );
     assert!(
-        evm.contains("zeroize::Zeroizing::new([0u8; 32])"),
-        "the fixed-size key copy must be a Zeroizing buffer"
+        code_contains(&evm, "zeroize::Zeroizing::new([0u8; 32])"),
+        "the fixed-size key copy must be a Zeroizing buffer (in code)"
     );
 
     let pairing = read_repo_file("crates/nist-agent-mobile-pairing/src/pairing.rs");
     assert!(
         drop_impl_wipes(&pairing, "PairingToken", "self.0.zeroize();"),
-        "PairingToken::drop must zeroize the bearer token in executable code"
+        "PairingToken::drop must zeroize the bearer token unconditionally"
     );
 }
 
-/// Remove `//` line comments and `/* */` block comments (string literals
-/// are not expected in a `Drop` body; a `//` inside one would only make
-/// this check stricter).
-fn strip_rust_comments(src: &str) -> String {
+/// Source with `//` and `/* */` comments removed and every string
+/// literal's contents emptied (`"..."` becomes `""`), so only executable
+/// code remains.
+fn code_only(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut rest = src;
     while !rest.is_empty() {
@@ -451,6 +506,23 @@ fn strip_rust_comments(src: &str) -> String {
             rest = r.find('\n').map_or("", |i| &r[i..]);
         } else if let Some(r) = rest.strip_prefix("/*") {
             rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+        } else if let Some(r) = rest.strip_prefix('"') {
+            let mut chars = r.char_indices();
+            let mut close = r.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => {
+                        close = i + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str("\"\"");
+            rest = &r[close..];
         } else {
             let c = rest.chars().next().unwrap_or_default();
             out.push(c);
@@ -460,49 +532,102 @@ fn strip_rust_comments(src: &str) -> String {
     out
 }
 
-/// True when `impl Drop for <ty>` exists and its body, with comments
-/// removed and whitespace collapsed, contains the statement `stmt`.
-fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
-    let code = strip_rust_comments(src);
-    let Some(after) = code.split(&format!("impl Drop for {ty}")).nth(1) else {
-        return false;
-    };
-    let Some(open) = after.find('{') else {
-        return false;
-    };
+fn squash(s: &str) -> String {
+    s.split_whitespace().collect()
+}
+
+/// `needle` occurs in executable code (not in a comment or string).
+fn code_contains(src: &str, needle: &str) -> bool {
+    squash(&code_only(src)).contains(&squash(needle))
+}
+
+/// The `{ ... }` block starting at the first `{` at or after `from`:
+/// returns (open, close) byte offsets of its braces.
+fn block_at(code: &str, from: usize) -> Option<(usize, usize)> {
+    let open = from + code[from..].find('{')?;
     let mut depth = 0usize;
-    let mut end = None;
-    for (i, ch) in after[open..].char_indices() {
+    for (i, ch) in code[open..].char_indices() {
         match ch {
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    end = Some(open + i);
-                    break;
+                    return Some((open, open + i));
                 }
             }
             _ => {}
         }
     }
-    let Some(end) = end else {
+    None
+}
+
+/// True when `impl Drop for <ty>` has a `fn drop` whose body contains
+/// `stmt` as a top-level statement: in executable code (not a comment
+/// or string) and not nested inside a conditional, loop, closure or
+/// other inner block, so the wipe runs on every drop.
+fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
+    let code = code_only(src);
+    let Some(impl_at) = code.find(&format!("impl Drop for {ty}")) else {
         return false;
     };
-    let squash = |s: &str| s.split_whitespace().collect::<String>();
-    squash(&after[open..end]).contains(&squash(stmt))
+    let Some((impl_open, impl_close)) = block_at(&code, impl_at) else {
+        return false;
+    };
+    let Some(fn_at) = code[impl_open..impl_close].find("fn drop") else {
+        return false;
+    };
+    let Some((open, close)) = block_at(&code, impl_open + fn_at) else {
+        return false;
+    };
+    let mut top = String::new();
+    let mut depth = 0usize;
+    for ch in code[open + 1..close].chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => top.push(ch),
+            _ => {}
+        }
+    }
+    squash(&top).contains(&squash(stmt))
 }
 
 #[test]
-fn drop_wipe_check_rejects_a_commented_out_wipe() {
-    let live = "impl Drop for T {\n    fn drop(&mut self) {\n        self.0.zeroize();\n    }\n}\n";
+fn drop_wipe_check_rejects_a_wipe_that_does_not_always_run() {
+    let wipe = "self.0.zeroize();";
+    let live = "impl Drop for T {\n    fn drop(&mut self) {\n        use zeroize::Zeroize;\n        self.0.zeroize();\n    }\n}\n";
     let line_commented =
         "impl Drop for T {\n    fn drop(&mut self) {\n        // self.0.zeroize();\n    }\n}\n";
     let block_commented =
         "impl Drop for T {\n    fn drop(&mut self) {\n        /* self.0.zeroize(); */\n    }\n}\n";
+    let in_string =
+        "impl Drop for T {\n    fn drop(&mut self) {\n        let _ = \"self.0.zeroize();\";\n    }\n}\n";
+    let conditional = "impl Drop for T {\n    fn drop(&mut self) {\n        if self.1 {\n            self.0.zeroize();\n        }\n    }\n}\n";
     let elsewhere =
-        "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { t.0.zeroize(); }\n";
-    assert!(drop_impl_wipes(live, "T", "self.0.zeroize();"));
-    assert!(!drop_impl_wipes(line_commented, "T", "self.0.zeroize();"));
-    assert!(!drop_impl_wipes(block_commented, "T", "self.0.zeroize();"));
-    assert!(!drop_impl_wipes(elsewhere, "T", "self.0.zeroize();"));
+        "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { self.0.zeroize(); }\n";
+    assert!(drop_impl_wipes(live, "T", wipe));
+    for (name, src) in [
+        ("line comment", line_commented),
+        ("block comment", block_commented),
+        ("string literal", in_string),
+        ("conditional", conditional),
+        ("outside Drop", elsewhere),
+    ] {
+        assert!(
+            !drop_impl_wipes(src, "T", wipe),
+            "{name} must not count as a wipe"
+        );
+    }
+    assert!(code_contains(
+        "let a = Zeroizing::new([0u8; 32]);",
+        "Zeroizing::new([0u8; 32])"
+    ));
+    assert!(!code_contains(
+        "// let a = Zeroizing::new([0u8; 32]);",
+        "Zeroizing::new([0u8; 32])"
+    ));
+    assert!(!code_contains(
+        "let s = \"Zeroizing::new([0u8; 32])\";",
+        "Zeroizing::new([0u8; 32])"
+    ));
 }

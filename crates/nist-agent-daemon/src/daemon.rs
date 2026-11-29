@@ -518,10 +518,11 @@ mod tests {
         );
     }
 
-    /// The per-connection read is capped: a request line longer than
+    /// The per-connection read is capped: a request longer than
     /// `MAX_REQUEST_BYTES` is refused even when its prefix is a valid
-    /// request (trailing JSON whitespace keeps it decodable if the cap
-    /// is ever lifted, so a missing cap shows up as a `Status` reply).
+    /// request. The client sends no newline and keeps its write half
+    /// open, so a daemon that buffered until newline or EOF (no bounded
+    /// reader) would never answer and the timeout fails the test.
     #[tokio::test]
     async fn over_length_request_is_refused_not_dispatched() {
         let (_tmp, mut daemon) = fixture_daemon();
@@ -529,17 +530,24 @@ mod tests {
         let server = tokio::spawn(async move {
             daemon.serve_once().await.unwrap();
         });
-        let mut stream = UnixStream::connect(&path).await.expect("connect");
-        let mut line = IpcRequest::Status.to_line();
-        line.push_str(&" ".repeat(MAX_REQUEST_BYTES as usize + 512));
-        line.push('\n');
-        stream.write_all(line.as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
+        let stream = UnixStream::connect(&path).await.expect("connect");
+        let (r, mut w) = stream.into_split();
+        let line = IpcRequest::Status.to_line();
+        let mut payload = line.trim_end().as_bytes().to_vec();
+        payload.extend(std::iter::repeat_n(b' ', MAX_REQUEST_BYTES as usize + 512));
+        w.write_all(&payload).await.unwrap();
+        // `w` stays open (no newline, no EOF) until the reply arrives.
 
-        let (r, _w) = stream.into_split();
         let mut reader = BufReader::new(r);
         let mut buf = String::new();
-        reader.read_line(&mut buf).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reader.read_line(&mut buf),
+        )
+        .await
+        .expect("the daemon must answer at the byte limit, not wait for newline or EOF")
+        .unwrap();
+        drop(w);
         match IpcResponse::from_line(&buf).unwrap() {
             IpcResponse::Error { message, .. } => {
                 assert!(message.contains("byte limit"), "got {message}")
