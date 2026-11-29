@@ -791,7 +791,15 @@ mod signing_key_scope {
     ];
 
     /// The only actions a job holding signing material may use.
-    const ALLOWED_ACTIONS: &[&str] = &["actions/download-artifact@", "actions/upload-artifact@"];
+    /// Exact upstream commits: GitHub also resolves a fork's commit
+    /// through the parent repository, so a name prefix is not enough.
+    const ALLOWED_ACTIONS: &[&str] = &[
+        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    ];
+
+    /// GitHub-hosted runner labels a signing job may use.
+    const HOSTED_RUNNERS: &[&str] = &["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"];
 
     /// The only commands a job holding signing material may run (shell
     /// keywords and builtins, hashing, and the prebuilt signer).
@@ -916,11 +924,28 @@ mod signing_key_scope {
     /// Lines of a non-release workflow that reach a secret off
     /// OTHER_WORKFLOW_SECRETS.
     pub(super) fn other_workflow_secret_problems(name: &str, text: &str) -> Vec<String> {
-        text.lines()
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out: Vec<String> = lines
+            .iter()
             .enumerate()
             .filter(|(_, l)| references_secret_outside(l, OTHER_WORKFLOW_SECRETS))
             .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
-            .collect()
+            .collect();
+        // The signing environment belongs to release.yml alone.
+        for (i, l) in lines.iter().enumerate() {
+            let t = strip_comment(l).trim();
+            let env_value = t.strip_prefix("environment:").map(str::trim);
+            let named = env_value == Some("")
+                && lines.get(i + 1).is_some_and(|n| {
+                    strip_comment(n).trim().trim_start_matches("name:").trim() == "release"
+                        && strip_comment(n).trim().starts_with("name:")
+                });
+            let unquoted = |v: &str| v.trim_matches(|c| c == '"' || c == '\'').to_string();
+            if named || env_value.is_some_and(|v| unquoted(v) == "release") {
+                out.push(format!("{name}:{}: uses the release environment", i + 1));
+            }
+        }
+        out
     }
 
     fn env_name_problem(name: &str) -> Option<String> {
@@ -1132,7 +1157,7 @@ mod signing_key_scope {
             let t = l.trim_start().trim_start_matches('-').trim_start();
             if let Some(action) = t.strip_prefix("uses:") {
                 let action = strip_comment(action).trim();
-                if !ALLOWED_ACTIONS.iter().any(|a| action.starts_with(a)) {
+                if !ALLOWED_ACTIONS.iter().any(|a| action == *a) {
                     return Some(format!("line {}: uses {action}", i + 1));
                 }
             }
@@ -1140,6 +1165,12 @@ mod signing_key_scope {
                 if t.starts_with(key) {
                     return Some(format!("line {}: sets {key}", i + 1));
                 }
+            }
+            if t.starts_with("env:") && strip_comment(t) != "env:" {
+                return Some(format!(
+                    "line {}: env must be a block mapping in a signing job",
+                    i + 1
+                ));
             }
             if strip_comment(t) == "env:" {
                 // Each key of this step's env mapping.
@@ -1153,7 +1184,8 @@ mod signing_key_scope {
                     .take_while(|(_, el)| indent(el) > env_indent)
                 {
                     if let Some((name, _)) = strip_comment(el).trim().split_once(':') {
-                        if let Some(why) = env_name_problem(name.trim()) {
+                        let name = name.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if let Some(why) = env_name_problem(name) {
                             return Some(format!("line {}: {why}", k + 1));
                         }
                     }
@@ -1175,6 +1207,44 @@ mod signing_key_scope {
         }
     }
 
+    /// Env names a job binds to signing material (not a true/false
+    /// comparison of it).
+    fn signing_env_names(lines: &[&str], job: &Job) -> Vec<String> {
+        job.lines
+            .clone()
+            .filter(|&i| references_signing_secret(lines[i]))
+            .filter_map(|i| {
+                let t = strip_comment(lines[i]).trim();
+                let (name, value) = t.split_once(':')?;
+                let boolean = value.contains("!= ''") || value.contains("== ''");
+                (!boolean && !name.contains(' ')).then(|| name.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// A signing env value may appear in shell text only as the
+    /// emptiness test `[ -z "$NAME" ]`: masking hides the whole value,
+    /// not a slice or a transformed copy of it.
+    fn key_value_use(lines: &[&str], step: &Range<usize>, names: &[String]) -> Option<String> {
+        let script = run_script(lines, step)?;
+        for name in names {
+            let mut rest = script.clone();
+            for allowed in [
+                format!("[ -z \"${name}\" ]"),
+                format!("[ -z \"${{{name}}}\" ]"),
+            ] {
+                rest = rest.replace(&allowed, "");
+            }
+            if rest.contains(&format!("${name}")) || rest.contains(&format!("${{{name}")) {
+                return Some(format!(
+                    "line {}: uses ${name} other than in [ -z \"${name}\" ]",
+                    step.start + 1
+                ));
+            }
+        }
+        None
+    }
+
     /// Every way `wf` puts signing material within reach of code that
     /// compiles or runs repository / dependency code.
     pub(super) fn violations(wf: &str) -> Vec<String> {
@@ -1184,6 +1254,17 @@ mod signing_key_scope {
             Err(e) => return vec![format!("cannot parse the workflow layout: {e}")],
         };
         let mut out = Vec::new();
+        // Top-level keys after the jobs block apply to every job but sit
+        // outside every job's lines: refuse them.
+        if let Some(after) =
+            (jobs_at + 1..lines.len()).find(|&i| is_effective(lines[i]) && indent(lines[i]) == 0)
+        {
+            out.push(format!(
+                "line {}: top-level key after the jobs block ({})",
+                after + 1,
+                strip_comment(lines[after])
+            ));
+        }
         for (i, l) in lines.iter().enumerate().take(jobs_at) {
             if references_signing_secret(l) {
                 out.push(format!(
@@ -1227,7 +1308,7 @@ mod signing_key_scope {
                     ));
                 }
                 if let Some(runner) = t.strip_prefix("runs-on:") {
-                    if !runner.trim().starts_with("ubuntu-") {
+                    if !HOSTED_RUNNERS.contains(&runner.trim()) {
                         out.push(format!(
                             "job {}: line {}: signing job must run on a GitHub-hosted ubuntu runner",
                             job.name,
@@ -1247,7 +1328,11 @@ mod signing_key_scope {
                     ));
                 }
             }
+            let names = signing_env_names(&lines, job);
             for step in &job.steps {
+                if let Some(why) = key_value_use(&lines, step, &names) {
+                    out.push(format!("job {}: {why}", job.name));
+                }
                 if let Some(why) = signing_step_problem(&lines, step) {
                     out.push(format!(
                         "job {}: holds signing material and runs something outside the \
@@ -1662,11 +1747,22 @@ fn signing_job_allowlist_closes_second_round_gaps() {
     };
     let v = |s: &str| signing_key_scope::violations(s);
     let ok = "if [ -z \"$RELEASE_SIGNING_KEY_HEX\" ]; then echo none; fi";
-    assert!(v(&job("ubuntu-latest", "", ok)).is_empty(), "{:?}", v(&job("ubuntu-latest", "", ok)));
+    assert!(
+        v(&job("ubuntu-latest", "", ok)).is_empty(),
+        "{:?}",
+        v(&job("ubuntu-latest", "", ok))
+    );
     // 1. top-level keys after the jobs block.
-    for tail in ["env:\n  K: x\n", "defaults:\n  run:\n    shell: perl {0}\n", "concurrency: x\n"] {
+    for tail in [
+        "env:\n  K: x\n",
+        "defaults:\n  run:\n    shell: perl {0}\n",
+        "concurrency: x\n",
+    ] {
         let wf = format!("{}{tail}", job("ubuntu-latest", "", ok));
-        assert!(!v(&wf).is_empty(), "must catch a top-level key after jobs: {tail}");
+        assert!(
+            !v(&wf).is_empty(),
+            "must catch a top-level key after jobs: {tail}"
+        );
     }
     // 2. the key's value used other than in an emptiness test.
     for run in [
@@ -1674,11 +1770,21 @@ fn signing_job_allowlist_closes_second_round_gaps() {
         "echo \"$RELEASE_SIGNING_KEY_HEX\"",
         "test -n \"${RELEASE_SIGNING_KEY_HEX}\"",
     ] {
-        assert!(!v(&job("ubuntu-latest", "", run)).is_empty(), "must catch: {run}");
+        assert!(
+            !v(&job("ubuntu-latest", "", run)).is_empty(),
+            "must catch: {run}"
+        );
     }
     // 3. exact hosted runner labels only.
-    for runner in ["ubuntu-builder", "[self-hosted, ubuntu-latest]", "${{ matrix.os }}"] {
-        assert!(!v(&job(runner, "", ok)).is_empty(), "must catch runner {runner}");
+    for runner in [
+        "ubuntu-builder",
+        "[self-hosted, ubuntu-latest]",
+        "${{ matrix.os }}",
+    ] {
+        assert!(
+            !v(&job(runner, "", ok)).is_empty(),
+            "must catch runner {runner}"
+        );
     }
     for runner in ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"] {
         assert!(v(&job(runner, "", ok)).is_empty(), "{runner} is hosted");
@@ -1689,16 +1795,30 @@ fn signing_job_allowlist_closes_second_round_gaps() {
         "        env: { BASH_ENV: x }\n        with:\n          RELEASE",
     );
     assert!(!v(&flow).is_empty(), "flow-form env is refused");
-    assert!(!v(&job("ubuntu-latest", "          \"BASH_ENV\": x\n", ok)).is_empty(), "quoted env names are checked");
+    assert!(
+        !v(&job("ubuntu-latest", "          \"BASH_ENV\": x\n", ok)).is_empty(),
+        "quoted env names are checked"
+    );
     // 5. artifact actions pinned to the exact upstream commits.
     let fork = job("ubuntu-latest", "", ok).replace(
         "    steps:\n",
         "    steps:\n      - uses: actions/download-artifact@0123456789012345678901234567890123456789\n",
     );
-    assert!(!v(&fork).is_empty(), "an unknown commit of an allowed action is refused");
+    assert!(
+        !v(&fork).is_empty(),
+        "an unknown commit of an allowed action is refused"
+    );
     // 6. other workflows may not use the release environment.
-    assert!(!signing_key_scope::other_workflow_secret_problems("x.yml", "    environment: release\n").is_empty());
-    assert!(!signing_key_scope::other_workflow_secret_problems("x.yml", "    environment:\n      name: release\n").is_empty());
+    assert!(!signing_key_scope::other_workflow_secret_problems(
+        "x.yml",
+        "    environment: release\n"
+    )
+    .is_empty());
+    assert!(!signing_key_scope::other_workflow_secret_problems(
+        "x.yml",
+        "    environment:\n      name: release\n"
+    )
+    .is_empty());
 }
 
 /// Every action the release workflow uses is pinned by a full commit
