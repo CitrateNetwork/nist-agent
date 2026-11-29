@@ -1229,7 +1229,23 @@ mod signing_key_scope {
     const EXACT_COMMANDS: &[&[&str]] = &[
         &["set", "-euo", "pipefail"],
         &["chmod", "+x", "signer-bin/sign-manifest"],
+        &[
+            "./signer-bin/sign-manifest",
+            "--input",
+            "manifest/release.manifest.toml",
+            "--out",
+            "manifest/release.manifest.toml",
+            "--expect-daemon",
+            "\"bin/citrate-agent=$GATED_SHA256\"",
+            "--expect-version",
+            "\"$GITHUB_REF_NAME\"",
+            "--expect-git-rev",
+            "\"$GITHUB_SHA\"",
+        ],
     ];
+
+    /// The pinned signer call, for fixtures.
+    pub(super) const SIGNER_CALL: &str = "./signer-bin/sign-manifest --input manifest/release.manifest.toml --out manifest/release.manifest.toml --expect-daemon \"bin/citrate-agent=$GATED_SHA256\" --expect-version \"$GITHUB_REF_NAME\" --expect-git-rev \"$GITHUB_SHA\"";
 
     fn simple_command_problem(cmd: &SimpleCommand) -> Option<String> {
         for name in &cmd.assigns {
@@ -1638,8 +1654,10 @@ jobs:
             echo \"mismatch; got $got\"
             exit 1
           fi
-          ./signer-bin/sign-manifest --input m.toml
-";
+          SIGNER_CALL
+"
+    .replace("SIGNER_CALL", signing_key_scope::SIGNER_CALL);
+    let clean_sign = clean_sign.as_str();
     let v = |s: &str| signing_key_scope::violations(&format!("{head}{s}"));
     assert!(
         v(clean_sign).is_empty(),
@@ -1648,7 +1666,7 @@ jobs:
     );
 
     let swap = |from: &str, to: &str| clean_sign.replace(from, to);
-    let run_line = "./signer-bin/sign-manifest --input m.toml";
+    let run_line = signing_key_scope::SIGNER_CALL;
     // The pre-fix shape: the key on the step that runs cargo.
     for leak in [
         "cargo run --release --locked --bin sign-manifest",
@@ -2017,6 +2035,14 @@ fn signing_job_allowlist_closes_third_round_gaps() {
     ] {
         assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
     }
+    // The signer's own arguments are pinned too.
+    let call = signing_key_scope::SIGNER_CALL;
+    assert!(v(&job("", call)).is_empty(), "{:?}", v(&job("", call)));
+    let environ = call.replacen("manifest/release.manifest.toml", "/proc/self/environ", 1);
+    assert!(
+        !v(&job("", &environ)).is_empty(),
+        "a different signer input is refused"
+    );
     for l in [
         "    environment: { name: release }\n",
         "    environment: [release]\n",
