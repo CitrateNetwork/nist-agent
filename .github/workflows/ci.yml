@@ -69,7 +69,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.99.1"
           components: clippy,rustfmt
 
       - name: Install system deps
@@ -105,6 +105,32 @@ jobs:
       - name: release signer lockfile is current
         run: cargo metadata --locked --format-version 1 --manifest-path scripts/release/Cargo.toml > /dev/null
 
+  # RUSTSEC-2026-0620, second layer (the text guard runs first in the deny job): build
+  # curve25519-dalek 4.x with this job's toolchain, .cargo config and environment and fail if its
+  # rlib carries AVX-512 IFMA code or symbols, its build script reported cfg(nightly) or a backend
+  # outside serial/fiat/simd, or the probe cannot see (scripts/probe-dalek-backend.py). The
+  # self-test forces the backend on and must detect it. Both lockfiles resolve the same 4.1.3, so
+  # one build covers the signer's graph too.
+  dalek-0620:
+    name: dalek-0620 (curve25519-dalek backend probe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      LOCAL_CI_PLATFORMS: linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.99.1"
+      - name: build probe and its self-test
+        run: |
+          python3 scripts/probe-dalek-backend.py --self-test
+          python3 scripts/probe-dalek-backend.py
+
   deny:
     name: cargo deny check (Rule 1 supply chain)
     runs-on: ubuntu-latest
@@ -113,18 +139,22 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0, AVX-512 backend) is
-      # ignored in deny.toml and .cargo/audit.toml until 2027-01-31. Both
-      # lockfiles hold 4.1.3, whose AVX-512 code is compiled only under
-      # cfg(nightly). The guard fails CI when that stops being true: a 5.0.x
-      # row, a nightly or beta toolchain, the rustc bootstrap override or a
-      # forced nightly cfg (the one stable-channel path), an AVX-512 backend
-      # or target feature, a native CPU target, or a stale / expired ignore.
-      # The script's docstring has the evidence.
+      # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0: wrong scalar multiplication results from
+      # the AVX-512 IFMA backend; published 2026-11-29). Cargo.lock and scripts/release/Cargo.lock
+      # hold 4.1.3 only, through ed25519-dalek 2.2.0. In 4.x that backend is compiled only under
+      # the crate's nightly cfg, which its build script sets for a nightly compiler; every
+      # toolchain here is a pinned stable release (rust-toolchain.toml, the workflows and
+      # Dockerfile.builder: 1.99.1). Same guard and probe as citrate-core #1045 (the docstring of
+      # scripts/check-dalek-avx512.py has the evidence and the one stable-channel path, which the
+      # guard refuses; scripts/probe-dalek-backend.py checks the built rlib, in the dalek-0620 job
+      # below). The fix, 5.1.0, needs ed25519-dalek 3, which the pinned citrate-agent-core and
+      # citrate-chain revs have not taken. EXPIRES 2027-02-28 (added 2026-11-29), in deny.toml and
+      # .cargo/audit.toml.
       - name: RUSTSEC-2026-0620 acceptance guard
         run: |
-          python3 scripts/ci/check_dalek_avx512.py --self-test
-          python3 scripts/ci/check_dalek_avx512.py
+          python3 scripts/check-dalek-avx512.py --self-test
+          python3 scripts/check-dalek-avx512.py
+          python3 scripts/check-dalek-avx512.py --lock scripts/release/Cargo.lock
 
       - name: Configure SSH deploy keys for federation deps
         env:
@@ -157,7 +187,7 @@ jobs:
       - name: Install Rust (deny needs the toolchain to resolve graph)
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.99.1"
 
       - name: Install system deps
         run: |

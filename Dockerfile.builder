@@ -23,7 +23,7 @@
 #   docker buildx imagetools inspect debian:bookworm-slim
 FROM debian:bookworm-slim@sha256:0104b334637a5f19aa9c983a91b54c89887c0984081f2068983107a6f6c21eeb
 
-ARG RUST_VERSION=stable
+ARG RUST_VERSION=1.99.1
 
 # Native deps:
 # - build-essential / clang / cmake → llama-cpp-2 (feat-model-llamacpp).
