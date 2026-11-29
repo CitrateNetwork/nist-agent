@@ -4,7 +4,7 @@
   "day_zero_date": "2026-05-20",
   "tests": {
     "count": 236,
-    "command": "cargo test --workspace 2>&1 | grep 'test result:' | awk '{s+=$4}END{print s}'"
+    "command": "set -o pipefail; cargo test --workspace 2>&1 | grep 'test result:' | awk '{s+=$4}END{print s}'"
   },
   "specs": {
     "count": 5,

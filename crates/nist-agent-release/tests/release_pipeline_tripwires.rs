@@ -361,76 +361,177 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// `(advisory id, expiry day)` for every deny.toml ignore whose reason
-/// carries `EXPIRES YYYY-MM-DD`. Panics on a malformed date so a typo
-/// cannot silently disable the expiry.
-fn time_boxed_ignores(deny: &str) -> Vec<(String, i64)> {
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Parse an exact `YYYY-MM-DD` Gregorian date to days since the epoch;
+/// None for anything else (wrong shape, month 13, February 30, ...).
+fn parse_date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = s.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    (1..=days_in_month(y, m))
+        .contains(&d)
+        .then(|| days_from_civil(y, m, d))
+}
+
+/// The first `RUSTSEC-YYYY-NNNN` id on a line.
+fn advisory_id(line: &str) -> Option<&str> {
+    let at = line.find("RUSTSEC-")?;
+    let id = line.get(at..at + 17)?;
+    let ok = id.as_bytes()[8..12].iter().all(u8::is_ascii_digit)
+        && id.as_bytes()[12] == b'-'
+        && id.as_bytes()[13..17].iter().all(u8::is_ascii_digit);
+    ok.then_some(id)
+}
+
+/// `(advisory id, expiry day)` for every entry line (not a whole-line
+/// comment) that names an advisory and carries `EXPIRES YYYY-MM-DD`.
+/// Panics on a malformed or impossible date, or an EXPIRES with no
+/// advisory id, so a typo cannot silently move or disable an expiry.
+fn time_boxed_ignores(file: &str) -> Vec<(String, i64)> {
     let mut out = Vec::new();
-    for line in deny.lines().filter(|l| !l.trim_start().starts_with('#')) {
+    for line in file.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let Some(at) = line.find("EXPIRES ") else {
             continue;
         };
-        let id = line
-            .split("id = \"")
-            .nth(1)
-            .and_then(|r| r.split('"').next())
-            .unwrap_or_else(|| panic!("EXPIRES outside an ignore entry: {line}"));
-        let date = &line[at + "EXPIRES ".len()..];
-        let parts: Vec<i64> = date
-            .get(..10)
-            .unwrap_or_default()
-            .split('-')
-            .map(|p| p.parse::<i64>().unwrap_or(-1))
-            .collect();
-        assert!(
-            parts.len() == 3 && parts.iter().all(|&p| p > 0) && (1..=12).contains(&parts[1]),
-            "malformed EXPIRES date for {id}: {date}"
-        );
-        out.push((
-            id.to_string(),
-            days_from_civil(parts[0], parts[1], parts[2]),
-        ));
+        let id =
+            advisory_id(line).unwrap_or_else(|| panic!("EXPIRES outside an ignore entry: {line}"));
+        let date = line[at + "EXPIRES ".len()..].get(..10).unwrap_or_default();
+        let day =
+            parse_date(date).unwrap_or_else(|| panic!("malformed EXPIRES date for {id}: {date:?}"));
+        out.push((id.to_string(), day));
     }
     out
 }
 
-/// cargo-deny has no expiry for `ignore` entries, so this enforces the
-/// `EXPIRES YYYY-MM-DD` written in their reasons: once the date passes,
-/// the suite fails until the advisory is fixed or the window is renewed.
+/// Advisory ids listed (not commented out) in a file's ignore entries.
+fn ignored_ids(file: &str) -> Vec<String> {
+    file.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(advisory_id)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Advisories whose ignore must always be time-boxed while present.
+const MUST_BE_TIME_BOXED: &[&str] = &["RUSTSEC-2026-0387"];
+
+/// Checks one advisory policy file pair as of `today` (days since epoch);
+/// returns every problem found.
+fn advisory_policy_problems(deny: &str, audit: &str, today: i64) -> Vec<String> {
+    let mut problems = Vec::new();
+    let deny_boxed = time_boxed_ignores(deny);
+    let audit_boxed = time_boxed_ignores(audit);
+    for (file, boxed) in [
+        ("deny.toml", &deny_boxed),
+        (".cargo/audit.toml", &audit_boxed),
+    ] {
+        for (id, until) in boxed.iter() {
+            if today > *until {
+                problems.push(format!("{file}: {id} is past its EXPIRES date"));
+            }
+        }
+    }
+    for (file, text, boxed) in [
+        ("deny.toml", deny, &deny_boxed),
+        (".cargo/audit.toml", audit, &audit_boxed),
+    ] {
+        for id in ignored_ids(text) {
+            if MUST_BE_TIME_BOXED.contains(&id.as_str()) && !boxed.iter().any(|(b, _)| *b == id) {
+                problems.push(format!(
+                    "{file}: {id} must carry an EXPIRES date while ignored"
+                ));
+            }
+        }
+    }
+    // An advisory ignored by both gates keeps one window.
+    for (id, until) in &deny_boxed {
+        if ignored_ids(audit).contains(id) && !audit_boxed.contains(&(id.clone(), *until)) {
+            problems.push(format!(
+                ".cargo/audit.toml: {id} must use deny.toml's EXPIRES date"
+            ));
+        }
+    }
+    for (id, _) in &audit_boxed {
+        if ignored_ids(deny).contains(id) && !deny_boxed.iter().any(|(d, _)| d == id) {
+            problems.push(format!(
+                "deny.toml: {id} must be time-boxed like .cargo/audit.toml"
+            ));
+        }
+    }
+    problems
+}
+
+/// cargo-deny and cargo-audit apply ignore entries without a date check,
+/// so this enforces the `EXPIRES YYYY-MM-DD` written next to them in
+/// deny.toml (CI `cargo deny`) and .cargo/audit.toml (the release
+/// `cargo audit` gate): once a date passes, the suite fails until the
+/// advisory is fixed or the window is renewed.
 #[test]
 fn time_boxed_advisory_ignores_have_not_expired() {
     let deny = read_repo_file("deny.toml");
-    let boxed = time_boxed_ignores(&deny);
-    assert!(
-        boxed.iter().any(|(id, _)| id == "RUSTSEC-2026-0387"),
-        "the crypto-bigint ignore must stay time-boxed: {boxed:?}"
-    );
+    let audit = read_repo_file(".cargo/audit.toml");
     let today = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after 1970")
         .as_secs() as i64
         / 86_400;
-    let expired: Vec<&String> = boxed
-        .iter()
-        .filter(|(_, until)| today > *until)
-        .map(|(id, _)| id)
-        .collect();
-    assert!(
-        expired.is_empty(),
-        "deny.toml ignores past their EXPIRES date: {expired:?}"
-    );
+    let problems = advisory_policy_problems(&deny, &audit, today);
+    assert!(problems.is_empty(), "advisory ignore policy: {problems:#?}");
 }
 
 #[test]
-fn expiry_parser_flags_past_dates_and_rejects_typos() {
+fn advisory_expiry_policy_catches_expiry_typos_and_drift() {
     assert_eq!(days_from_civil(1970, 1, 1), 0);
-    assert_eq!(days_from_civil(2027, 1, 31), 20_849);
+    assert_eq!(parse_date("2027-01-31"), Some(20_849));
+    assert_eq!(parse_date("2028-02-29"), Some(days_from_civil(2028, 2, 29)));
+    for bad in [
+        "2027-02-29",
+        "2027-02-31",
+        "2027-01-91",
+        "2027-13-01",
+        "2027-00-10",
+        "27-01-31",
+        "2027-1-31x",
+        "2027/01/31",
+    ] {
+        assert_eq!(parse_date(bad), None, "{bad} must be rejected");
+    }
     let deny = r#"ignore = [
-    { id = "RUSTSEC-0000-0001", reason = "x; EXPIRES 2027-01-31" },
+    { id = "RUSTSEC-2026-0387", reason = "x; EXPIRES 2027-01-31" },
     { id = "RUSTSEC-0000-0002", reason = "no window" },
 ]"#;
-    let boxed = time_boxed_ignores(deny);
-    assert_eq!(boxed, vec![("RUSTSEC-0000-0001".to_string(), 20_849)]);
-    let typo = r#"{ id = "RUSTSEC-0000-0003", reason = "EXPIRES 2027-13-01" },"#;
+    let audit = "ignore = [\n    \"RUSTSEC-2026-0387\", # x; EXPIRES 2027-01-31\n]\n";
+    let last_day = 20_849;
+    assert!(advisory_policy_problems(deny, audit, last_day).is_empty());
+    // The first UTC day after the window fails.
+    assert_eq!(advisory_policy_problems(deny, audit, last_day + 1).len(), 2);
+    // Removing the advisory entirely (fixed upstream) is allowed.
+    assert!(advisory_policy_problems("ignore = []", "ignore = []", last_day + 400).is_empty());
+    // Dropping the window while still ignoring is not.
+    let unboxed = deny.replace("x; EXPIRES 2027-01-31", "x");
+    assert!(!advisory_policy_problems(&unboxed, "ignore = []", last_day).is_empty());
+    // The two gates must agree on the window.
+    let later = audit.replace("2027-01-31", "2027-06-30");
+    assert!(!advisory_policy_problems(deny, &later, last_day).is_empty());
+    // Typos panic rather than silently extending a window.
+    let typo = r#"{ id = "RUSTSEC-0000-0003", reason = "EXPIRES 2027-02-30" },"#;
     assert!(std::panic::catch_unwind(|| time_boxed_ignores(typo)).is_err());
 }
