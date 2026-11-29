@@ -763,7 +763,11 @@ fn unwrap_gate_scans_path_dependencies() {
         "crates/demo/Cargo.toml",
         "[package]\nname = \"demo\"\n\n[dependencies]\nx = { path = \"../../libs/x\" }\n",
     );
-    write_fixture_file(&root, "libs/x/Cargo.toml", "[package]\nname = \"x\"\n\n[build-dependencies]\ny = { path = \"../y\" }\n");
+    write_fixture_file(
+        &root,
+        "libs/x/Cargo.toml",
+        "[package]\nname = \"x\"\n\n[build-dependencies]\ny = { path = \"../y\" }\n",
+    );
     write_fixture_file(&root, "libs/x/src/lib.rs", "pub fn x() {}\n");
     // A transitive path dependency (here a build-dependency of x).
     write_fixture_file(&root, "libs/y/Cargo.toml", "[package]\nname = \"y\"\n");
@@ -773,7 +777,10 @@ fn unwrap_gate_scans_path_dependencies() {
         "pub fn f(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
     );
     let (code, log) = run_unwrap_gate(&root);
-    assert_eq!(code, 1, "a path dependency must be scanned; got {code}: {log}");
+    assert_eq!(
+        code, 1,
+        "a path dependency must be scanned; got {code}: {log}"
+    );
     assert!(log.contains("libs/y/src/lib.rs:2:"), "{log}");
     fs::remove_dir_all(&root).expect("clean fixture");
 }
