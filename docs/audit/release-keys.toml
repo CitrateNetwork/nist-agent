@@ -1,0 +1,32 @@
+# nist-agent release-signing keyring (public keys only).
+#
+# Machine-readable companion to docs/audit/RELEASE_PUBKEY.txt and
+# pinned by crates/nist-agent-release/tests/release_keyring.rs.
+#
+# key_id = first 16 hex chars of SHA-256 over the 32 raw public-key
+#          bytes (nist_agent_release::release_key_id).
+# status = "active"   the release workflow signs with this key
+#          "retiring" still listed so operators can verify older
+#                     bundles during the overlap; never used to sign;
+#                     removed on or before retire_by
+#
+# Exactly one key is "active". The private half of the active key
+# lives only in the `release` environment secret
+# RELEASE_SIGNING_KEY_HEX and in 1Password (vault citrate-release).
+
+[[key]]
+key_id = "011b4a2b72a6987a"
+algorithm = "ed25519"
+public_key_hex = "7c5134d5ce93cbcf238cdbe708845f64f43c88c92c8521fe59935802aa2f8094"
+status = "active"
+created = "2026-11-29"
+note = "Rotation key, generated 2026-11-29 (owner-approved rotation)."
+
+[[key]]
+key_id = "668c979a17c76109"
+algorithm = "ed25519"
+public_key_hex = "ac6ac3e45e88befb7e1b600a68baa7b75a1289bba4bec092807fcebafd090fd7"
+status = "retiring"
+created = "2026-05-22"
+retire_by = "2026-12-31"
+note = "v0.1.0-rc soft key, rotated out as a precaution on 2026-11-29. Signed v0.1.0-rc.0 through rc.4. Verify-only; never signs again."
