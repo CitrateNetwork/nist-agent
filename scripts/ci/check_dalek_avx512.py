@@ -75,7 +75,7 @@ REFUSED = [
     ("RUSTC_BOOTSTRAP", re.compile(r"RUSTC_BOOTSTRAP", re.IGNORECASE)),
     ("a rustc wrapper or replacement rustc", re.compile(
         r"""(?:RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|rustc-wrapper|rustc-workspace-wrapper)\s*[:=]\s*["']?(?!sccache\b)[^\s"']"""
-        r"""|^\s*rustc\s*=|\bRUSTC\s*[:=]\s*["']?[^\s"']""", re.IGNORECASE)),
+        r"""|^\s*rustc\s*=|(?-i:(?:^\s*|\bexport\s+|\benv\s+)RUSTC\s*[:=]\s*["']?[^\s"'])""", re.IGNORECASE)),
     ("curve25519_dalek_backend = simd/avx512", re.compile(
         r"""curve25519_dalek_backend\s*=\s*\\?["']?(?:simd|avx512|unstable_avx512)\b""")),
     ("an AVX-512 target feature", re.compile(r"avx512(?:ifma|vl)", re.IGNORECASE)),
@@ -84,7 +84,7 @@ REFUSED = [
         r"""\+(?:nightly|beta)\b|rust-toolchain@(?:nightly|beta)|toolchain:\s*["']?(?:nightly|beta)"""
         r"""|RUSTUP_TOOLCHAIN\s*[:=]\s*["']?(?:nightly|beta)|channel\s*=\s*["'](?:nightly|beta)"""
         r"""|default-toolchain[\s=]+["']?(?:nightly|beta)|RUST_VERSION\s*=\s*["']?(?:nightly|beta)"""
-        r"""|rustup\s+(?:run|override\s+set|default|toolchain\s+install|install)\s+["']?(?:nightly|beta)""")),
+        r"""|rustup\s+(?:run|override\s+set|default|toolchain\s+install|install)\s+(?:--?\S+(?:\s+(?!nightly|beta)[^\s-]\S*)?\s+)*["']?(?:nightly|beta)""")),
 ]
 STABLE = re.compile(r"^(?:stable|1\.\d+(?:\.\d+)?)$")
 WORKFLOW_TOOLCHAIN = re.compile(r"""^\s*(?:toolchain|RUSTUP_TOOLCHAIN)\s*:\s*["']?([^"'\s#]+)""")
@@ -303,6 +303,11 @@ def self_test() -> None:
         ("RUSTC_WRAPPER env", wf, "  RUSTC_WRAPPER: ./wrap.sh\n", 1),
         ("replacement rustc", ".cargo/config.toml", '[build]\nrustc = "/tmp/rustc"\n', 1),
         ("sccache wrapper", wf, "  RUSTC_WRAPPER: sccache\n", 0),
+        ("rustup override with a flag first", wf, "        run: rustup override set --path . nightly\n", 1),
+        ("RUSTC env", wf, "  RUSTC: /tmp/rustc\n", 1),
+        ("export RUSTC", "scripts/b.sh", "export RUSTC=/tmp/rustc\n", 1),
+        ("rustc version echo", "scripts/b.sh", 'echo "rustc: $(rustc -V)"\n', 0),
+        ("step name mentions rustc", wf, "      - name: Print rustc: version\n", 0),
     ]
     scan_cases = [
         (".github/workflows/ci.yml", True), ("scripts/release/build.sh", True), (SELF, False),
