@@ -173,3 +173,9 @@ jobs:
 
       - name: cargo deny check
         run: cargo deny check
+
+      # The release signer has its own Cargo.lock (scripts/release) and is
+      # the process that holds the signing key, so its graph gets the same
+      # advisory gate (same deny.toml, found by walking up from it).
+      - name: cargo deny check advisories (release signer lockfile)
+        run: cargo deny --manifest-path scripts/release/Cargo.toml check advisories

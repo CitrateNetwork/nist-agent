@@ -123,7 +123,7 @@ yanked = "deny"
 # These ignores MUST be empty before the v1.0.0 tag.
 ignore = [
     # ── ANSI-escape logger advisory ───────────────────────────
-    { id = "RUSTSEC-2025-0055", reason = "ANSI escape logging vulnerability via transitive log dep; remediation tracked in S-13 prep alongside structured-logging migration" },
+    { id = "RUSTSEC-2025-0055", reason = "ANSI escape logging vulnerability via tracing-subscriber 0.2 (ark-relations, citrate-chain); remediation tracked in S-13 prep alongside structured-logging migration; re-review window set 2026-11-28, EXPIRES 2027-01-31" },
     # ── unmaintained transitive crates (no safe upgrade available) ──
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained (via Slint text/render stack, build/render-time only); no safe upgrade — track a Slint bump that moves to harfrust — S-13" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained (via Slint font parsing, build/render-time only); no safe upgrade — track a Slint bump that moves to skrifa — S-13" },

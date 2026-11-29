@@ -491,6 +491,21 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
             );
         }
     }
+    // A window written anywhere else for an ignored id (a preceding
+    // comment line, another entry's comment) cannot be tied to its entry.
+    for line in text.lines() {
+        if !line.contains("EXPIRES ") {
+            continue;
+        }
+        let value = toml_value_part(line);
+        for id in &ids {
+            if line.contains(id.as_str())
+                && !(value.contains(&format!("\"{id}\"")) || value.contains(&format!("'{id}'")))
+            {
+                panic!("{id}: an EXPIRES outside its own entry line cannot be tied to it: {line}");
+            }
+        }
+    }
     ids.iter()
         .map(|id| {
             let quoted = [format!("\"{id}\""), format!("'{id}'")];
@@ -534,11 +549,7 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
 }
 
 /// Advisories whose ignore must always be time-boxed while present.
-const MUST_BE_TIME_BOXED: &[&str] = &[
-    "RUSTSEC-2026-0387",
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-];
+const MUST_BE_TIME_BOXED: &[&str] = &["RUSTSEC-2026-0387", "RUSTSEC-2025-0055"];
 
 /// Problems with the two advisory gates' ignore policies as of `today`
 /// (days since epoch).
@@ -665,4 +676,6 @@ ignore = [
     assert!(std::panic::catch_unwind(|| audit_ignores(escaped)).is_err());
     let orphan = "[advisories]\nignore = [\n    \"RUSTSEC-0000-0014\",\n] # EXPIRES 2027-01-31\n";
     assert!(std::panic::catch_unwind(|| audit_ignores(orphan)).is_err());
+    let preceding = "[advisories]\nignore = [\n    # RUSTSEC-0000-0015 EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0015\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(preceding)).is_err());
 }
