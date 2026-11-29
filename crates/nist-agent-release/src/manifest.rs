@@ -411,6 +411,22 @@ mod tests {
         );
     }
 
+    // The CLI trusts the first model entry as SI-7 truth; a release that
+    // ships no model must not carry a signed model / capsule entry.
+    #[test]
+    fn refuse_kinds_rejects_an_unproduced_model_entry() {
+        let m = sample(); // carries Model and ModelLicense entries
+        let err = m
+            .refuse_kinds(&[ArtifactKind::Model, ArtifactKind::ModelLicense, ArtifactKind::Capsule])
+            .unwrap_err();
+        assert!(matches!(err, ReleaseError::UnexpectedArtifactKind { .. }), "{err:?}");
+        let mut only_daemon = sample();
+        only_daemon.artifacts.truncate(1);
+        only_daemon
+            .refuse_kinds(&[ArtifactKind::Model, ArtifactKind::ModelLicense, ArtifactKind::Capsule])
+            .expect("a daemon-only manifest has none of them");
+    }
+
     #[test]
     fn require_release_identity_binds_version_and_git_rev() {
         let m = sample();
