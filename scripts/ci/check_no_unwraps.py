@@ -35,6 +35,7 @@ this script for projects that want AST-grade enforcement.
 """
 from __future__ import annotations
 
+import functools
 import glob
 import os
 import re
@@ -732,12 +733,19 @@ def workspace_members() -> tuple[list[Path], list[str]]:
 DEP_TABLES = ("dependencies", "build-dependencies")
 
 
-def _dep_paths(data: dict) -> list[str]:
+def _dep_paths(data: dict, is_root: bool = False) -> list[str]:
     """`path` values of the production dependency tables of a parsed
     Cargo.toml: [dependencies], [build-dependencies], their
-    [target.<cfg>.*] forms and [workspace.dependencies]. Dev-dependencies
-    only build tests, so they are not production code."""
+    [target.<cfg>.*] forms and [workspace.dependencies], plus, for the
+    root manifest (the only one cargo honours them in), [patch.<source>]
+    and [replace]. Dev-dependencies only build tests, so they are not
+    production code."""
     tables: list = [data.get(t) for t in DEP_TABLES]
+    if is_root:
+        patch = data.get("patch")
+        if isinstance(patch, dict):
+            tables += list(patch.values())
+        tables.append(data.get("replace"))
     target = data.get("target")
     if isinstance(target, dict):
         for spec in target.values():
@@ -783,7 +791,7 @@ def path_dependencies(seeds: list[Path]) -> tuple[list[Path], list[str]]:
         except tomllib.TOMLDecodeError:
             continue  # cargo_target_roots falls back for unparseable manifests
         rel_manifest = os.path.relpath(manifest, root)
-        for value in _dep_paths(data):
+        for value in _dep_paths(data, is_root=manifest == root / "Cargo.toml"):
             raw = manifest.parent / value
             dep = Path(os.path.abspath(raw))
             where = f"{rel_manifest}: path dependency {value!r}"
@@ -833,6 +841,9 @@ def cargo_target_roots() -> tuple[set[Path], list[Path]]:
         build = toml.parent / "build.rs"
         if build.is_file():
             roots.add(Path(os.path.abspath(build)))
+    for crate_dir in forced_crate_dirs():
+        if not _symlink_component(crate_dir):
+            roots.update(default_targets(crate_dir))
     return roots, rejected
 
 
@@ -1045,6 +1056,48 @@ def _manifests_under(dirs: list[Path]) -> list[Path]:
     return out
 
 
+def _cargo_config_problems(dirs: list[Path]) -> list[str]:
+    """cargo also reads [patch] and `paths` overrides from .cargo/config
+    files, which can pull in crates the gate does not follow: fail closed
+    on either (and on a config that does not parse)."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        return []
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    problems = []
+    seen: set[Path] = set()
+    for d in [root] + dirs:
+        for name in ("config", "config.toml"):
+            cfg = Path(os.path.abspath(d / ".cargo" / name))
+            if cfg in seen or not (cfg.is_file() or cfg.is_symlink()):
+                continue
+            seen.add(cfg)
+            rel = os.path.relpath(cfg, root)
+            if _symlink_component(cfg):
+                problems.append(f"{rel} is a symlink or outside the checkout; fails closed")
+                continue
+            try:
+                data = tomllib.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+            except tomllib.TOMLDecodeError:
+                problems.append(f"{rel} does not parse; cannot rule out path overrides; fails closed")
+                continue
+            for key in ("patch", "paths"):
+                if key in data:
+                    problems.append(f"{rel} sets `{key}` (a crate source override); fails closed")
+    return problems
+
+
+def default_targets(crate_dir: Path) -> list[Path]:
+    """cargo's default target files of a crate directory."""
+    out = [crate_dir / "src" / "lib.rs", crate_dir / "src" / "main.rs", crate_dir / "build.rs"]
+    bins = crate_dir / "src" / "bin"
+    if bins.is_dir() and not bins.is_symlink():
+        out += sorted(bins.glob("*.rs"))
+    return [Path(os.path.abspath(p)) for p in out if p.is_file()]
+
+
+@functools.cache
 def _crate_dirs() -> tuple[list[Path], list[str]]:
     """Scan folders, workspace members and path dependencies, with the
     problems that make any of them unknowable."""
@@ -1053,7 +1106,14 @@ def _crate_dirs() -> tuple[list[Path], list[str]]:
     members, _member_problems = workspace_members()
     seeds = [root / "Cargo.toml"] + _manifests_under(folders + members)
     deps, dep_problems = path_dependencies(seeds)
-    return folders + members + deps, dep_problems
+    return folders + members + deps, dep_problems + _cargo_config_problems(members + deps)
+
+
+def forced_crate_dirs() -> list[Path]:
+    """Workspace members and path dependencies: their default targets
+    are crate roots even under a folder the exclusions skip (tests/)."""
+    dirs, _ = _crate_dirs()
+    return dirs[len(RUST_PROD_DIRS):]  # _crate_dirs lists the scan folders first
 
 
 def scan_roots_problems() -> list[str]:
