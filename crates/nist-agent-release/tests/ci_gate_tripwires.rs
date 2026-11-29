@@ -363,6 +363,41 @@ fn unwrap_gate_allows_attributes_between_cfg_test_and_mod() {
 }
 
 #[test]
+fn unwrap_gate_follows_path_and_include_targets_outside_the_scan_roots() {
+    // Code pulled in by `#[path]` (also via cfg_attr) or `include!` is
+    // compiled into the crate even when it lives outside crates/ or src/.
+    let root = unwrap_gate_fixture(
+        "path-include",
+        "#[path = \"../../../shared/a.rs\"]\npub mod a;\n#[cfg_attr(all(), path = r\"../../../shared/b.rs\")]\npub mod b;\npub mod c {\n    include!(\"../../../shared/c.rs\");\n}\n",
+    );
+    for (rel, body) in [
+        (
+            "shared/a.rs",
+            "pub fn a(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+        ),
+        (
+            "shared/b.rs",
+            "pub fn b(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+        ),
+        (
+            "shared/c.rs",
+            "pub fn c(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+        ),
+    ] {
+        write_fixture_file(&root, rel, body);
+    }
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "path/include targets must be scanned; got {code}: {log}"
+    );
+    for rel in ["shared/a.rs:2:", "shared/b.rs:2:", "shared/c.rs:2:"] {
+        assert!(log.contains(rel), "{rel} must be flagged: {log}");
+    }
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_attribute_lines_must_be_a_single_attribute() {
     // A line that starts with `#[` and ends with `]` but carries an item
     // in between is not an attribute line; the module after it is not
@@ -594,9 +629,10 @@ fn key_and_token_material_stays_on_the_zeroize_path() {
     );
 }
 
-/// Source with `//` and `/* */` comments removed and every string
-/// literal's contents emptied (`"..."` becomes `""`), so only executable
-/// code remains.
+/// Source with `//` and `/* */` comments removed, every string
+/// literal's contents emptied (`"..."` becomes `""`) and every char
+/// literal blanked (`'"'` becomes `' '`), so only executable code
+/// remains. Lifetimes (`'a`) are kept as code.
 fn code_only(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut rest = src;
@@ -605,6 +641,40 @@ fn code_only(src: &str) -> String {
             rest = r.find('\n').map_or("", |i| &r[i..]);
         } else if let Some(r) = rest.strip_prefix("/*") {
             rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+        } else if let Some(r) = rest.strip_prefix('\'') {
+            // Char literal (`'x'`, `'\''`, `'\u{7b}'`) or a lifetime.
+            let mut it = r.char_indices();
+            let lit_end = match it.next() {
+                Some((_, '\\')) => {
+                    let mut end = None;
+                    let mut esc = true;
+                    for (i, c) in it {
+                        if esc {
+                            esc = false;
+                        } else if c == '\\' {
+                            esc = true;
+                        } else if c == '\'' {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    end
+                }
+                Some((_, c)) => r[c.len_utf8()..]
+                    .starts_with('\'')
+                    .then_some(c.len_utf8() + 1),
+                None => None,
+            };
+            match lit_end {
+                Some(end) => {
+                    out.push_str("' '");
+                    rest = &r[end..];
+                }
+                None => {
+                    out.push('\'');
+                    rest = r;
+                }
+            }
         } else if let Some(r) = rest.strip_prefix('"') {
             let mut chars = r.char_indices();
             let mut close = r.len();
@@ -661,10 +731,13 @@ fn block_at(code: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 /// True when `impl Drop for <ty>` has a `fn drop` whose body contains
-/// `stmt` as a top-level statement: in executable code (not a comment
-/// or string), not nested inside a conditional, loop, closure or other
-/// inner block, and with no `return` or `?` anywhere in the body that
-/// could leave before it, so the wipe runs on every drop.
+/// `stmt` as a top-level statement: in executable code (not a comment,
+/// string or char literal), not nested inside a conditional, loop or
+/// other inner block, starting a statement (preceded by the body start,
+/// `;`, `{` or `}`, so not a closure body, an assignment or the target of
+/// an attribute such as `#[cfg(..)]`), and with no `return` or `?`
+/// anywhere in the body that could leave before it, so the wipe runs on
+/// every drop.
 fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
     let code = code_only(src);
     let Some(impl_at) = code.find(&format!("impl Drop for {ty}")) else {
@@ -690,13 +763,30 @@ fn drop_impl_wipes(src: &str, ty: &str, stmt: &str) -> bool {
     let mut depth = 0usize;
     for ch in body.chars() {
         match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
+            '{' => {
+                if depth == 0 {
+                    top.push('{');
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    top.push('}');
+                }
+            }
             _ if depth == 0 => top.push(ch),
             _ => {}
         }
     }
-    squash(&top).contains(&squash(stmt))
+    let top = squash(&top);
+    let stmt = squash(stmt);
+    top.match_indices(&stmt).any(|(i, _)| {
+        top[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| matches!(c, ';' | '{' | '}'))
+    })
 }
 
 #[test]
