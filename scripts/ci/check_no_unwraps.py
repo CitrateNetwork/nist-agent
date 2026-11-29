@@ -582,9 +582,12 @@ def _references(
         if in_tests(pos):
             continue
         if in_macro(pos):
-            # Inside a macro body only an inline `mod <name> {` is safe;
-            # anything else may become a file module at the call site.
-            if not RUST_INLINE_MOD_RE.match(code, pos):
+            # Inside a macro body only an inline `mod <name> { ... }` with
+            # no macro variables in it is safe; anything else may become a
+            # file module at the call site, or nest caller tokens (and
+            # their `mod x;`) one directory deeper.
+            im = RUST_INLINE_MOD_RE.match(code, pos)
+            if not im or "$" in code[im.end() - 1 : _match_bracket(code, im.end() - 1) + 1]:
                 out.append((pos, None, MACRO_PROBLEM, None))
             continue
         if not RUST_MOD_WELL_FORMED_RE.match(code, pos):
