@@ -459,6 +459,11 @@ fn unwrap_gate_path_and_include_fail_closed() {
             6,
         ),
         (
+            "split-mod-keyword",
+            "macro_rules! emit {\n    ($k:tt, $n:tt) => {\n        pub $k $n;\n    };\n}\nemit!(mod, h);\n",
+            6,
+        ),
+        (
             "macro-body-mod",
             "macro_rules! decl {\n    () => {\n        pub mod h;\n    };\n}\n",
             3,
