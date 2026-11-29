@@ -1236,18 +1236,24 @@ fn signer_binds_the_manifest_to_the_gate_hash() {
         sign.contains("GATED_SHA256: ${{ needs.repro-compare.outputs.gated_sha256 }}"),
         "the sign step takes the gate hash from repro-compare, not from the build job"
     );
-    assert!(
-        sign.contains(r#"--expect "bin/citrate-agent=$GATED_SHA256""#),
-        "the signer is passed --expect bin/citrate-agent=<gate hash>"
-    );
+    for flag in [
+        r#"--expect-daemon "bin/citrate-agent=$GATED_SHA256""#,
+        r#"--expect-version "$GITHUB_REF_NAME""#,
+        r#"--expect-git-rev "$GITHUB_SHA""#,
+    ] {
+        assert!(sign.contains(flag), "the signer is passed {flag}");
+    }
     assert!(
         !sign.contains("needs.build.outputs.gated_sha256"),
         "the build job must not supply the hash the signer checks"
     );
     let signer = read_repo_file("scripts/release/src/main.rs");
     assert!(
-        signer.contains("required = true") && signer.contains("require_artifact_sha256"),
-        "sign-manifest must require --expect and check it before signing"
+        signer.contains("required = true")
+            && signer.contains("require_daemon_sha256")
+            && signer.contains("require_release_identity")
+            && signer.contains("hide_env_values = true"),
+        "sign-manifest must require the daemon / identity bindings and hide the key's env value"
     );
 }
 

@@ -527,12 +527,15 @@ jobs:
             echo "see docs/audit/HSM_SEAM.md for the production signing path"
           fi
           # The manifest comes from the build job, which runs workspace
-          # code; the signer refuses it unless its binary entry is the
-          # reproducibility-gate hash.
+          # code; the signer refuses it unless its only daemon entry is the
+          # reproducibility-gate hash and its version / git_rev are this
+          # tag and commit (from the run context, not the build job).
           ./signer-bin/sign-manifest \
             --input manifest/release.manifest.toml \
             --out manifest/release.manifest.toml \
-            --expect "bin/citrate-agent=$GATED_SHA256"
+            --expect-daemon "bin/citrate-agent=$GATED_SHA256" \
+            --expect-version "$GITHUB_REF_NAME" \
+            --expect-git-rev "$GITHUB_SHA"
 
       - name: upload signed release manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
