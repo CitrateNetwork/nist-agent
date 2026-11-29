@@ -35,6 +35,7 @@ this script for projects that want AST-grade enforcement.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -52,18 +53,23 @@ RUST_UNWRAP_RE = re.compile(r"\.unwrap\s*\(")
 # `crates` covers this repo's Cargo-workspace layout (`crates/*/src`); the
 # others are kept for single-crate layouts.
 RUST_PROD_DIRS = ["crates", "src", "core", "node", "wallet", "cli", "faucet"]
-RUST_EXCLUDE_PATTERNS = [
-    re.compile(r"(?:^|/)tests/"),
-    re.compile(r"(?:^|/)target/"),
-    re.compile(r"(?:^|/)benches/"),
-    re.compile(r"test_[^/]+\.rs$"),
-    re.compile(r"_test\.rs$"),
-    re.compile(r"_tests\.rs$"),
-]
+# Exclusions apply only OUTSIDE a `src/` directory: crate-level
+# integration tests (`tests/`), `benches/` and build output (`target/`),
+# plus test-named files there. Inside `src/` every file is compiled as a
+# module of the crate, so every file is scanned whatever its name; test
+# code under `src/` lives in `#[cfg(test)] mod` items or uses
+# `.expect("...")` / the pragma.
+RUST_EXCLUDED_DIRS = {"tests", "benches", "target"}
+RUST_TEST_FILE_RE = re.compile(r"^(?:test_[^/]+|[^/]+_tests?)\.rs$")
 
 
 def is_excluded_rust(rel: str) -> bool:
-    return any(p.search(rel) for p in RUST_EXCLUDE_PATTERNS)
+    parts = rel.split("/")
+    in_src = "src" in parts
+    prefix = parts[: parts.index("src")] if in_src else parts[:-1]
+    if any(p in RUST_EXCLUDED_DIRS for p in prefix):
+        return True
+    return not in_src and bool(RUST_TEST_FILE_RE.match(parts[-1]))
 
 
 ALLOW_PRAGMA = "// allow-unwrap:"
@@ -189,10 +195,6 @@ def mask_rust(text: str, comments: list[tuple[int, int]] | None = None) -> str:
 # more attribute lines, then `mod <name>`: either an inline
 # `mod <name> { ... }` or an external `mod <name>;` declaration.
 RUST_TEST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)")
-RUST_EXTERNAL_MOD_RE = re.compile(
-    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
-)
-RUST_PATH_ATTR_RE = re.compile(r"#\[\s*path\b")
 
 
 def test_module_line(lines: list[str], i: int) -> int | None:
@@ -202,12 +204,28 @@ def test_module_line(lines: list[str], i: int) -> int | None:
         return None
     j = i + 1
     while j < len(lines):
-        t = lines[j].strip()
-        if t.startswith("#[") and t.endswith("]"):
+        if _is_single_attribute(lines[j].strip()):
             j += 1
             continue
         return j if RUST_TEST_MOD_RE.match(lines[j]) else None
     return None
+
+
+def _is_single_attribute(t: str) -> bool:
+    """`t` (a masked, stripped line) is exactly one `#[...]` attribute:
+    its brackets close at the last character, so no item hides between
+    two attributes on the line."""
+    if not t.startswith("#["):
+        return False
+    depth = 0
+    for k, ch in enumerate(t):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return k == len(t) - 1
+    return False
 
 
 def test_module_spans(code: str) -> list[tuple[int, int]]:
@@ -257,111 +275,56 @@ def test_module_spans(code: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _inside_checkout(path: Path) -> bool:
+def _symlink_component(path: Path) -> bool:
+    """True when `path` or any directory between it and the checkout root
+    is a symlink (or `path` lies outside the checkout)."""
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    p = Path(os.path.abspath(path))
     try:
-        path.resolve().relative_to(PROJECT_ROOT.resolve())
-    except (OSError, ValueError):
-        return False
-    return True
+        p.relative_to(root)
+    except ValueError:
+        return True
+    while p != root:
+        if p.is_symlink():
+            return True
+        p = p.parent
+    return False
 
 
-def _masked_source(path: Path, cache: dict[Path, str | None]) -> str | None:
-    """Masked text of a Rust file inside the checkout, or None."""
-    if path not in cache:
-        text = None
-        if path.is_file() and _inside_checkout(path):
-            try:
-                text = mask_rust(path.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                text = None
-        cache[path] = text
-    return cache[path]
+# `path = "..."` inside any attribute (`#[path = ..]`, `#[cfg_attr(.., path
+# = ..)]`) and `include!("...")` pull other files into the crate. Found on
+# the masked code (so text in comments and strings does not count); the
+# literal itself is read from the raw text at the same offset.
+RUST_STR_LIT_RE = re.compile(r'\s*r?(#*)"')
 
 
-def _top_level_external_mods(code: str) -> dict[str, list[bool]]:
-    """`mod <name>;` declarations at brace depth 0 of a masked file,
-    mapped to whether each one is `#[cfg(test)]`-gated."""
-    spans = test_module_spans(code)
-    depth_at = []
-    depth = 0
-    for ch in code:
-        depth_at.append(depth)
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-    out: dict[str, list[bool]] = {}
-    for m in RUST_EXTERNAL_MOD_RE.finditer(code):
-        pos = m.start(1)
-        if depth_at[pos] != 0:
+def _referenced_files(path: Path, text: str, code: str) -> list[tuple[int, Path]]:
+    """`(offset, file)` for every file named by a `path = "..."` attribute
+    or `include!("...")` in `path`, resolved relative to its directory
+    (and, for a non-mod.rs file, also relative to its module directory,
+    as rustc does)."""
+    out: list[tuple[int, Path]] = []
+    # No trailing \s* here: masking blanks the literal to spaces, so the
+    # whitespace before it is skipped on the raw text instead.
+    for m in re.finditer(r"\bpath\s*=|\binclude\s*!\s*\(", code):
+        st = m.end()
+        lm = RUST_STR_LIT_RE.match(text, st)
+        if not lm:
             continue
-        gated = any(s <= pos < e for s, e in spans)
-        out.setdefault(m.group(1), []).append(gated)
+        close = '"' + lm.group(1)
+        end = text.find(close, lm.end())
+        if end < 0:
+            continue
+        value = text[lm.end():end]
+        bases = [path.parent]
+        if path.name not in ("mod.rs", "lib.rs", "main.rs"):
+            bases.append(path.parent / path.stem)
+        for base in bases:
+            cand = Path(os.path.abspath(base / value))
+            if cand.exists() or cand.is_symlink():
+                out.append((m.start(), cand))
+                break
     return out
-
-
-def path_attr_targets(files: list[Path]) -> set[Path]:
-    """Files named by a `#[path = "..."]` attribute in any scanned file.
-    They are always treated as production (never excluded as a test
-    module file), since the attribute can reuse a test file in a
-    production module."""
-    targets: set[Path] = set()
-    for f in files:
-        if not _inside_checkout(f):
-            continue
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        code = mask_rust(text)
-        for m in RUST_PATH_ATTR_RE.finditer(code):
-            # The masked code blanks the string literal, so read the value
-            # from the raw text at the same offsets: `= "<path>"`.
-            v = re.match(r'\s*=\s*"([^"]*)"', text[m.end():])
-            if v:
-                targets.add((f.parent / v.group(1)).resolve())
-    return targets
-
-
-def is_test_module_file(
-    path: Path,
-    cache: dict[Path, str | None],
-    path_targets: set[Path],
-    depth: int = 0,
-) -> bool:
-    """True when `path` is the file of a module that exists only in the
-    test build. Every candidate parent (lib.rs, main.rs, mod.rs, <dir>.rs)
-    that declares `mod <name>;` must agree: each of its top-level
-    declarations is `#[cfg(test)]`-gated, or the parent is itself a test
-    module file. One production declaration anywhere (for example a
-    binary's main.rs next to a test-only declaration in lib.rs) makes the
-    file production. Files reused through `#[path]` are never test-only.
-    Anything not recognised is scanned.
-    """
-    if depth > 32 or path.resolve() in path_targets:
-        return False
-    if path.name == "mod.rs":
-        name, base = path.parent.name, path.parent.parent
-    else:
-        name, base = path.stem, path.parent
-    parents = [base / "lib.rs", base / "main.rs", base / "mod.rs", base.parent / (base.name + ".rs")]
-    declared = False
-    for parent in parents:
-        if parent == path:
-            continue
-        code = _masked_source(parent, cache)
-        if code is None:
-            continue
-        decls = _top_level_external_mods(code).get(name)
-        if not decls:
-            continue
-        declared = True
-        if all(decls):
-            continue
-        if is_test_module_file(parent, cache, path_targets, depth + 1):
-            continue
-        return False  # a production declaration builds this file
-    return declared
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
@@ -369,32 +332,47 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
 
     Matching runs on the masked source, so `.unwrap()` that appears only
     in comments, doc comments or string literals is not a call and is
-    not flagged; diagnostics quote the original line. A file that
-    resolves outside the checkout (a symlink) is reported without being
-    read, so CI never prints content from outside the tree.
+    not flagged; diagnostics quote the original line. Any symlink under
+    the scan roots (file or directory, wherever it points) is reported as
+    a violation without being read: CI never prints content from outside
+    the tree, and no code hides behind a link the walk does not follow.
     """
     violations: list[tuple[Path, int, str]] = []
-    cache: dict[Path, str | None] = {}
-    # `#[path]` users anywhere in the tree count, also in --files mode
-    # where the referencing file may not be among the changed files.
-    path_targets = path_attr_targets(sorted(set(files) | set(collect_rust_files([]))))
-    for path in files:
-        rel = str(path.relative_to(PROJECT_ROOT))
-        if is_excluded_rust(rel):
+    queue = [Path(os.path.abspath(f)) for f in files]
+    done: set[Path] = set()  # scanned or reported; each file at most once
+    # Files pulled in by production code: scanned even under a name or
+    # directory the exclusions would otherwise skip.
+    forced: set[Path] = set()
+    while queue:
+        path = queue.pop(0)
+        if path in done:
             continue
-        if not _inside_checkout(path):
-            violations.append(
-                (path, 0, "symlink resolves outside the checkout; not scanned")
-            )
+        if _symlink_component(path):
+            done.add(path)
+            violations.append((path, 0, "symlink or outside the checkout; not read"))
             continue
-        if is_test_module_file(path, cache, path_targets):
-            continue
+        rel = Path(os.path.abspath(path)).relative_to(
+            Path(os.path.abspath(PROJECT_ROOT))
+        ).as_posix()
+        if path not in forced and is_excluded_rust(rel):
+            continue  # not marked done: a later reference can force it
+        done.add(path)
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         comments: list[tuple[int, int]] = []
         code = mask_rust(text, comments)
+        spans = test_module_spans(code)
+        # Files this production code pulls in are compiled into the crate
+        # too, even outside the scan roots or under an excluded name: scan
+        # them. References made inside a #[cfg(test)] mod are test-only.
+        for pos, ref in _referenced_files(path, text, code):
+            if any(s <= pos < e for s, e in spans):
+                continue
+            forced.add(ref)
+            if ref not in done:
+                queue.append(ref)
         # Split on "\n" only: mask_rust keeps exactly the "\n" characters
         # (and every other character's position), so raw and masked lines
         # line up. str.splitlines would also split on form feeds or U+2028
@@ -403,7 +381,6 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
         line_starts = [0]
         for ln in lines:
             line_starts.append(line_starts[-1] + len(ln) + 1)
-        spans = test_module_spans(code)
         for m in RUST_UNWRAP_RE.finditer(code):
             pos = m.start()
             if any(s <= pos < e for s, e in spans):
@@ -416,19 +393,35 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
 
 
 def collect_rust_files(explicit_files: list[str]) -> list[Path]:
+    """Rust files to check. Explicit paths are taken as given (never
+    resolved through symlinks). A full scan walks the scan roots without
+    following links and also returns every symlink it meets (to a file or
+    a directory) so `check_rust` can fail closed on it."""
     if explicit_files:
         return [
-            (Path(f).resolve() if Path(f).is_absolute() else (PROJECT_ROOT / f).resolve())
+            Path(os.path.abspath(PROJECT_ROOT / f))
             for f in explicit_files
             if f.endswith(".rs")
         ]
     out: list[Path] = []
     for d in RUST_PROD_DIRS:
         root = PROJECT_ROOT / d
-        if not root.exists():
+        if root.is_symlink():
+            out.append(root)
             continue
-        out.extend(root.rglob("*.rs"))
-    return out
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            for name in list(dirnames):
+                if (base / name).is_symlink():
+                    out.append(base / name)
+            dirnames[:] = [n for n in dirnames if not (base / n).is_symlink()]
+            for name in filenames:
+                f = base / name
+                if f.is_symlink() or name.endswith(".rs"):
+                    out.append(f)
+    return sorted(out)
 
 
 ADAPTERS = {
@@ -467,7 +460,7 @@ def main() -> int:
         if violations:
             print(f"=== {lang}: {len(violations)} violations ===")
             for path, lineno, line in violations:
-                print(f"  {path.relative_to(PROJECT_ROOT)}:{lineno}: {line}")
+                print(f"  {Path(os.path.relpath(path, PROJECT_ROOT)).as_posix()}:{lineno}: {line}")
             total_violations += len(violations)
 
     if total_violations == 0:
