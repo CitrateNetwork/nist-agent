@@ -217,6 +217,30 @@ fn unwrap_gate_cfg_test_attribute_does_not_exempt_the_next_line() {
 }
 
 #[test]
+fn unwrap_gate_pragma_counts_only_in_a_comment() {
+    // The `// allow-unwrap:` pragma exempts a line only when it is a real
+    // comment; the same text inside a string literal is not a pragma.
+    let root = unwrap_gate_fixture(
+        "pragma",
+        "pub fn a(o: Option<u32>) -> u32 {\n    o.unwrap() // allow-unwrap: caller checked is_some\n}\npub fn b(o: Option<u32>) -> u32 {\n    let _s = \"// allow-unwrap: not a comment\"; o.unwrap()\n}\npub fn c() -> char {\n    let _q = '\\''; let _t = \"'\"; Some('x').unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "only the commented pragma may exempt; got {code}: {log}"
+    );
+    assert!(
+        log.contains("crates/demo/src/lib.rs:5:") && log.contains("crates/demo/src/lib.rs:8:"),
+        "the string-borne pragma and the line after an escaped char must be flagged: {log}"
+    );
+    assert!(
+        log.contains("=== rust: 2 violations ==="),
+        "the commented pragma line must stay exempt: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_ignores_unwrap_in_docs_comments_and_strings() {
     let root = unwrap_gate_fixture(
         "docs-strings",
