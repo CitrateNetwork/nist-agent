@@ -319,6 +319,10 @@ RUST_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s*")
 # A module declared from a macro variable (`mod $n;`) names a file the
 # scan cannot know.
 RUST_MOD_METAVAR_RE = re.compile(r"\bmod\s+\$")
+# `mod <name>` followed by neither `;` nor `{` (e.g. `emit!(pub mod h)`
+# through a token-forwarding macro) becomes a declaration only after
+# expansion, at the call site.
+RUST_MOD_ANY_RE = re.compile(r"\bmod\s+(?:r#)?\w+\s*")
 RUST_PLAIN_PATH_ATTR_RE = re.compile(r"#\s*\[\s*path\s*=")
 RUST_MACRO_RULES_RE = re.compile(r"\bmacro_rules\s*!\s*(?:r#)?\w+\s*([(\[{])")
 CLOSER = {"(": ")", "[": "]", "{": "}"}
@@ -570,6 +574,10 @@ def _references(
     for mm in RUST_MOD_METAVAR_RE.finditer(code):
         if not in_tests(mm.start()):
             out.append((mm.start(), None, "module declared from a macro variable", None))
+    for am in RUST_MOD_ANY_RE.finditer(code):
+        nxt = code[am.end():am.end() + 1]
+        if nxt not in (";", "{") and not in_tests(am.start()) and not in_macro(am.start()):
+            out.append((am.start(), None, "`mod` not followed by `;` or `{` (formed by a macro)", None))
     # mod name;  (default module file locations; a declaration whose file
     # the gate cannot find fails closed, since cargo could not build it
     # either unless the gate's lookup is wrong)
