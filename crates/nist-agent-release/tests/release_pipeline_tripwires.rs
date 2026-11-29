@@ -96,6 +96,20 @@ fn every_release_cargo_invocation_is_locked() {
     );
 }
 
+/// The release signer runs from its own lockfile (scripts/release) with
+/// the signing key, so the blocking release audit must cover that
+/// lockfile too, not only the workspace's.
+#[test]
+fn release_audit_covers_the_signer_lockfile() {
+    let wf = release_workflow();
+    assert!(
+        wf.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .any(|l| l.contains("cargo audit") && l.contains("--file scripts/release/Cargo.lock")),
+        "release.yml must run cargo audit --file scripts/release/Cargo.lock before signing"
+    );
+}
+
 /// FUA-NIST-AGENT-01 (hash binding): the artifact that ships must BE
 /// the artifact the reproducibility gate verified — same job
 /// artifact, hash-compared, never a third rebuild between the check
@@ -678,4 +692,8 @@ ignore = [
     assert!(std::panic::catch_unwind(|| audit_ignores(orphan)).is_err());
     let preceding = "[advisories]\nignore = [\n    # RUSTSEC-0000-0015 EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0015\",\n]\n";
     assert!(std::panic::catch_unwind(|| audit_ignores(preceding)).is_err());
+    // A window on its own comment line inside the ignore array, even
+    // without the id, cannot be tied to an entry either.
+    let detached = "[advisories]\nignore = [\n    # reason; EXPIRES 2027-01-31\n    \"RUSTSEC-0000-0016\",\n]\n";
+    assert!(std::panic::catch_unwind(|| audit_ignores(detached)).is_err());
 }
