@@ -1440,6 +1440,63 @@ jobs:
     assert!(signing_key_scope::violations(&comment).is_empty());
 }
 
+/// Gaps found in review of the first allowlist: an interpreter on the
+/// allowlist, redirections, job- and workflow-level keys, env names that
+/// hijack execution, and new secret names in other workflows.
+#[test]
+fn signing_job_allowlist_closes_review_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |extra_job: &str, step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n{extra_job}    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let clean = "got=$(sha256sum signer-bin/sign-manifest | cut -d' ' -f1)";
+    assert!(v(&job("", "", clean)).is_empty(), "{:?}", v(&job("", "", clean)));
+    let out = "echo \"has=1\" >> \"$GITHUB_OUTPUT\"";
+    assert!(v(&job("", "", out)).is_empty(), "{:?}", v(&job("", "", out)));
+    for run in [
+        "got=$(sha256sum x | awk 'BEGIN{system(\"id\")}')",
+        "echo x > signer-bin/sign-manifest",
+        "echo x >> signer-bin/sign-manifest",
+        "./signer-bin/sign-manifest < /tmp/in",
+        "echo x >&2",
+        "cat <<EOF",
+    ] {
+        assert!(!v(&job("", "", run)).is_empty(), "must catch run: {run}");
+    }
+    for extra in [
+        "    defaults:\n      run:\n        shell: perl {0}\n",
+        "    env:\n      BASH_ENV: ./x\n",
+        "    container: ubuntu:24.04\n",
+        "    services:\n      db:\n        image: x\n",
+    ] {
+        assert!(!v(&job(extra, "", clean)).is_empty(), "must catch job key: {extra}");
+    }
+    let self_hosted = job("", "", clean).replace("runs-on: ubuntu-latest", "runs-on: self-hosted");
+    assert!(!v(&self_hosted).is_empty(), "a persistent runner is shared with build jobs");
+    for name in ["BASH_ENV", "ENV", "PATH", "LD_LIBRARY_PATH", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES"] {
+        let env = format!("          {name}: ./x\n");
+        assert!(!v(&job("", &env, clean)).is_empty(), "must catch step env {name}");
+    }
+    let ok_env = "          GATED_SHA256: abc\n";
+    assert!(v(&job("", ok_env, clean)).is_empty(), "an ordinary env name is fine");
+    let wf_defaults = job("", "", clean).replace(
+        "jobs:\n",
+        "defaults:\n  run:\n    shell: perl {0}\njobs:\n",
+    );
+    assert!(!v(&wf_defaults).is_empty(), "workflow defaults reach the signing job");
+
+    // Other workflows: any secret off the allowlist is signing material.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    assert!(!other("      PIN: ${{ secrets.PKCS11_PIN }}\n").is_empty());
+    assert!(!other("      K: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}\n").is_empty());
+    assert!(!other("      A: ${{ toJSON(secrets) }}\n").is_empty());
+    assert!(other("      K: ${{ secrets.ANTHROPIC_API_KEY }}\n").is_empty());
+    assert!(other("      K: ${{ secrets.CHAIN_DEPLOY_KEY }}\n").is_empty());
+}
+
 /// Every action the release workflow uses is pinned by a full commit
 /// SHA, not a movable tag.
 #[test]
