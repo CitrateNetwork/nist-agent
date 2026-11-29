@@ -534,7 +534,7 @@ mod tests {
         let (r, mut w) = stream.into_split();
         let line = IpcRequest::Status.to_line();
         let mut payload = line.trim_end().as_bytes().to_vec();
-        payload.extend(std::iter::repeat_n(b' ', MAX_REQUEST_BYTES as usize + 512));
+        payload.extend(vec![b' '; MAX_REQUEST_BYTES as usize + 512]);
         w.write_all(&payload).await.unwrap();
         // `w` stays open (no newline, no EOF) until the reply arrives.
 

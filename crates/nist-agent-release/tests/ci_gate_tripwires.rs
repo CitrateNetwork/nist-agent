@@ -255,56 +255,72 @@ fn unwrap_gate_pragma_counts_only_in_a_comment() {
 }
 
 #[test]
-fn unwrap_gate_treats_external_test_module_files_as_tests() {
-    // `#[cfg(test)] mod tests;` puts tests.rs (and its own submodules) in
-    // the test build only; a plain `mod prod;` sibling stays production,
-    // and so does a file a production `#[path]` module reuses.
+fn unwrap_gate_scans_every_file_under_src_strictly() {
+    // The gate does not infer that a whole file is test-only: a decoy
+    // `#[cfg(test)] mod x;` in a stray file could otherwise hide a crate
+    // root or a production module. Files under src/ are always scanned,
+    // whatever their name; test code there uses `.expect()` or the pragma.
     let root = unwrap_gate_fixture(
-        "ext-files",
-        "mod prod;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod shared_t;\n#[path = \"shared_t.rs\"]\nmod shared;\n",
+        "src-strict",
+        "mod prod;\n#[cfg(test)]\nmod tests;\nmod attest_report;\nmod latest_block;\nmod benches;\npub fn r(o: Option<u32>) -> u32 {\n    o.unwrap()\n}\n",
     );
-    write_fixture_file(
-        &root,
-        "crates/demo/src/tests.rs",
-        "mod helpers;\n#[test]\nfn t() {\n    assert_eq!(Some(1).unwrap(), 1);\n}\n",
-    );
-    write_fixture_file(
-        &root,
-        "crates/demo/src/tests/helpers.rs",
-        "pub fn h() -> u32 {\n    Some(2).unwrap()\n}\n",
-    );
-    write_fixture_file(
-        &root,
-        "crates/demo/src/prod.rs",
-        "pub fn p(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
-    );
-    write_fixture_file(
-        &root,
-        "crates/demo/src/shared_t.rs",
-        "pub fn s(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
-    );
+    for (rel, body) in [
+        ("crates/demo/src/mod.rs", "#[cfg(test)]\nmod lib;\n"),
+        ("crates/demo/src.rs", "#[cfg(test)]\nmod src;\n"),
+        (
+            "crates/demo/src/tests.rs",
+            "pub fn t() -> u32 {\n    Some(1).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/src/prod.rs",
+            "pub fn p() -> u32 {\n    Some(2).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/src/attest_report.rs",
+            "pub fn a() -> u32 {\n    Some(3).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/src/latest_block.rs",
+            "pub fn l() -> u32 {\n    Some(4).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/src/benches/mod.rs",
+            "pub fn b() -> u32 {\n    Some(5).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/src/tests/inner.rs",
+            "pub fn i() -> u32 {\n    Some(6).unwrap()\n}\n",
+        ),
+        (
+            "crates/demo/tests/it.rs",
+            "#[test]\nfn it() {\n    Some(7).unwrap();\n}\n",
+        ),
+    ] {
+        write_fixture_file(&root, rel, body);
+    }
     let (code, log) = run_unwrap_gate(&root);
     assert_eq!(
         code, 1,
-        "production siblings must be flagged; got {code}: {log}"
+        "every src/ file must be scanned; got {code}: {log}"
     );
+    for rel in [
+        "crates/demo/src/lib.rs:8:",
+        "crates/demo/src/tests.rs:2:",
+        "crates/demo/src/prod.rs:2:",
+        "crates/demo/src/attest_report.rs:2:",
+        "crates/demo/src/latest_block.rs:2:",
+        "crates/demo/src/benches/mod.rs:2:",
+        "crates/demo/src/tests/inner.rs:2:",
+    ] {
+        assert!(log.contains(rel), "{rel} must be flagged: {log}");
+    }
     assert!(
-        log.contains("crates/demo/src/prod.rs:2:")
-            && log.contains("crates/demo/src/shared_t.rs:2:"),
-        "prod.rs and the #[path]-reused file must be flagged: {log}"
+        !log.contains("crates/demo/tests/it.rs"),
+        "the crate-level tests/ dir holds integration tests: {log}"
     );
-    assert!(
-        log.contains("=== rust: 2 violations ==="),
-        "tests.rs and tests/helpers.rs are test-only: {log}"
-    );
-    // --files mode (changed files only) must reach the same verdict for the
-    // #[path]-reused file even though lib.rs is not in the list.
-    let (code, log) = run_unwrap_gate_with(&root, &["--files", "crates/demo/src/shared_t.rs"]);
-    assert_eq!(
-        code, 1,
-        "--files must flag the #[path]-reused file; got {code}: {log}"
-    );
-    assert!(log.contains("crates/demo/src/shared_t.rs:2:"), "{log}");
+    // --files mode reaches the same verdict for a single changed file.
+    let (code, log) = run_unwrap_gate_with(&root, &["--files", "crates/demo/src/tests.rs"]);
+    assert_eq!(code, 1, "--files must scan src/tests.rs; got {code}: {log}");
     fs::remove_dir_all(&root).expect("clean fixture");
 }
 
@@ -346,30 +362,76 @@ fn unwrap_gate_allows_attributes_between_cfg_test_and_mod() {
     fs::remove_dir_all(&root).expect("clean fixture");
 }
 
+#[test]
+fn unwrap_gate_attribute_lines_must_be_a_single_attribute() {
+    // A line that starts with `#[` and ends with `]` but carries an item
+    // in between is not an attribute line; the module after it is not
+    // the one #[cfg(test)] gates.
+    let root = unwrap_gate_fixture(
+        "attr-trick",
+        "#[cfg(test)]\n#[inline] fn decoy() {} #[doc(hidden)]\npub mod inner {\n    pub fn f(o: Option<u32>) -> u32 {\n        o.unwrap()\n    }\n}\n",
+    );
+    assert_flags_only_line(
+        &root,
+        5,
+        "a decoy item between the attributes must not gate the module",
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
 #[cfg(unix)]
 #[test]
-fn unwrap_gate_fails_closed_on_a_symlink_out_of_the_checkout() {
-    // A PR-controlled symlink under crates/ must not make CI read (and
-    // print) a file outside the checkout.
+fn unwrap_gate_fails_closed_on_symlinks() {
+    // A PR-controlled symlink under the scan roots must neither make CI
+    // read (and print) a file outside the checkout, nor hide code behind
+    // a directory link the walk does not follow, nor redirect a file into
+    // an excluded path. Every symlink is a violation, never read.
     let root = unwrap_gate_fixture("symlink", "pub fn one() -> u32 {\n    1\n}\n");
     let outside = root.with_extension("outside.rs");
     fs::write(&outside, "let secret_marker = x.unwrap();\n").expect("write outside file");
-    std::os::unix::fs::symlink(&outside, root.join("crates/demo/src/linked.rs")).expect("symlink");
+    let outside_dir = root.with_extension("outside-dir");
+    fs::create_dir_all(&outside_dir).expect("mk outside dir");
+    fs::write(outside_dir.join("m.rs"), "pub fn m() { x.unwrap(); }\n").expect("write");
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/helper.rs",
+        "pub fn h() { y.unwrap(); }\n",
+    );
+    let src = root.join("crates/demo/src");
+    std::os::unix::fs::symlink(&outside, src.join("linked.rs")).expect("file link");
+    std::os::unix::fs::symlink(&outside_dir, src.join("impls")).expect("dir link");
+    std::os::unix::fs::symlink(
+        root.join("crates/demo/tests/helper.rs"),
+        src.join("helper.rs"),
+    )
+    .expect("in-tree link");
     let (code, log) = run_unwrap_gate(&root);
-    assert_eq!(
-        code, 1,
-        "an escaping symlink must fail the gate; got {code}: {log}"
-    );
-    assert!(
-        log.contains("crates/demo/src/linked.rs") && log.contains("outside the checkout"),
-        "the gate must name the link: {log}"
-    );
+    assert_eq!(code, 1, "symlinks must fail the gate; got {code}: {log}");
+    for rel in [
+        "crates/demo/src/linked.rs",
+        "crates/demo/src/impls",
+        "crates/demo/src/helper.rs",
+    ] {
+        assert!(
+            log.contains(&format!("{rel}:0: symlink")),
+            "{rel} must be reported as a symlink: {log}"
+        );
+    }
     assert!(
         !log.contains("secret_marker"),
         "the gate must not print content from outside the checkout: {log}"
     );
+    for rel in ["crates/demo/src/linked.rs", "crates/demo/src/helper.rs"] {
+        let (code, log) = run_unwrap_gate_with(&root, &["--files", rel]);
+        assert_eq!(code, 1, "--files {rel} must fail closed; got {code}: {log}");
+        assert!(
+            log.contains("symlink") && !log.contains("secret_marker"),
+            "{log}"
+        );
+    }
     fs::remove_dir_all(&root).expect("clean fixture");
     fs::remove_file(&outside).expect("clean outside file");
+    fs::remove_dir_all(&outside_dir).expect("clean outside dir");
 }
 
 #[test]
@@ -651,6 +713,9 @@ fn drop_wipe_check_rejects_a_wipe_that_does_not_always_run() {
     let elsewhere =
         "impl Drop for T {\n    fn drop(&mut self) {}\n}\nfn other(t: &mut T) { self.0.zeroize(); }\n";
     let early_return = "impl Drop for T {\n    fn drop(&mut self) {\n        if self.1 {\n            return;\n        }\n        self.0.zeroize();\n    }\n}\n";
+    let closure = "impl Drop for T {\n    fn drop(&mut self) {\n        let _w = || self.0.zeroize();\n    }\n}\n";
+    let cfg_off = "impl Drop for T {\n    fn drop(&mut self) {\n        #[cfg(any())]\n        self.0.zeroize();\n    }\n}\n";
+    let quote_char = "impl Drop for T {\n    fn drop(&mut self) {\n        let _q = '\"'; let _ = \"self.0.zeroize();\"; let _r = '\"';\n    }\n}\n";
     let early_try = "impl Drop for T {\n    fn drop(&mut self) {\n        let _ = (|| -> Option<()> { None })();\n        self.check()?;\n        self.0.zeroize();\n    }\n}\n";
     assert!(drop_impl_wipes(live, "T", wipe));
     for (name, src) in [
@@ -661,6 +726,9 @@ fn drop_wipe_check_rejects_a_wipe_that_does_not_always_run() {
         ("outside Drop", elsewhere),
         ("after an early return", early_return),
         ("after a ? early exit", early_try),
+        ("inside a closure", closure),
+        ("behind a cfg attribute", cfg_off),
+        ("in a string after a quote char", quote_char),
     ] {
         assert!(
             !drop_impl_wipes(src, "T", wipe),
