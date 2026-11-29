@@ -805,7 +805,7 @@ mod signing_key_scope {
         "false",
         "fi",
         "sha256sum",
-        "awk",
+        "cut",
         "chmod",
         "./signer-bin/sign-manifest",
     ];
@@ -816,6 +816,46 @@ mod signing_key_scope {
     /// Strings that, anywhere in such a job, could change what later
     /// steps execute or run code outside the allowlist.
     const BANNED_IN_SIGNING_JOB: &[&str] = &["GITHUB_ENV", "GITHUB_PATH", "LD_PRELOAD", "`"];
+
+    /// Secrets other workflows may use: the deploy keys, the job token
+    /// and the claim grader's API keys. Anything else outside release.yml
+    /// is treated as signing material.
+    const OTHER_WORKFLOW_SECRETS: &[&str] = &[
+        "AGENT_RUNTIME_DEPLOY_KEY",
+        "CHAIN_DEPLOY_KEY",
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ];
+
+    /// Env names that change what a shell or an action executes.
+    const BANNED_ENV_NAMES: &[&str] = &[
+        "BASH_ENV",
+        "ENV",
+        "PATH",
+        "IFS",
+        "CDPATH",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "HOME",
+        "TMPDIR",
+    ];
+    const BANNED_ENV_PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "GITHUB_",
+        "RUNNER_",
+        "ACTIONS_",
+        "BASH_FUNC",
+        "PYTHON",
+        "PERL",
+    ];
+
+    /// Job keys a signing job may not set: each changes where or how its
+    /// steps run, or puts env in every step.
+    const BANNED_JOB_KEYS: &[&str] = &["defaults:", "container:", "services:", "env:"];
 
     fn indent(line: &str) -> usize {
         line.len() - line.trim_start().len()
@@ -847,6 +887,12 @@ mod signing_key_scope {
     /// dynamically. Expression names are case-insensitive and may carry
     /// whitespace, so matching ignores both.
     pub(super) fn references_signing_secret(line: &str) -> bool {
+        references_secret_outside(line, NON_SIGNING_SECRETS)
+    }
+
+    /// True iff `line` names a secret not in `allowed`, or reaches secrets
+    /// dynamically.
+    fn references_secret_outside(line: &str, allowed: &[&str]) -> bool {
         if !is_effective(line) {
             return false;
         }
@@ -863,10 +909,25 @@ mod signing_key_scope {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .collect();
-            !NON_SIGNING_SECRETS
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&name))
+            !allowed.iter().any(|n| n.eq_ignore_ascii_case(&name))
         })
+    }
+
+    /// Lines of a non-release workflow that reach a secret off
+    /// OTHER_WORKFLOW_SECRETS.
+    pub(super) fn other_workflow_secret_problems(name: &str, text: &str) -> Vec<String> {
+        text.lines()
+            .enumerate()
+            .filter(|(_, l)| references_secret_outside(l, OTHER_WORKFLOW_SECRETS))
+            .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
+            .collect()
+    }
+
+    fn env_name_problem(name: &str) -> Option<String> {
+        let upper = name.to_ascii_uppercase();
+        (BANNED_ENV_NAMES.contains(&upper.as_str())
+            || BANNED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p)))
+        .then(|| format!("sets env {name}"))
     }
 
     struct Job {
@@ -1013,6 +1074,24 @@ mod signing_key_scope {
                     i += 2;
                     continue;
                 }
+                None if c == '<' => return Err("input redirection".into()),
+                None if c == '>' => {
+                    // Only an append to the step-output file is allowed.
+                    let rest: String = chars[i..].iter().collect();
+                    let target = rest.trim_start_matches('>').trim_start();
+                    if rest.starts_with(">>") && !rest.starts_with(">>>") {
+                        if let Some(after) = target.strip_prefix("\"$GITHUB_OUTPUT\"") {
+                            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                                i += rest.len() - after.len();
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "redirection {}",
+                        rest.lines().next().unwrap_or("").trim()
+                    ));
+                }
                 None => {}
             }
             if let Some(seg) = segments.last_mut() {
@@ -1060,6 +1139,24 @@ mod signing_key_scope {
             for key in ["shell:", "working-directory:"] {
                 if t.starts_with(key) {
                     return Some(format!("line {}: sets {key}", i + 1));
+                }
+            }
+            if strip_comment(t) == "env:" {
+                // Each key of this step's env mapping.
+                let env_indent = indent(l);
+                for (k, el) in lines
+                    .iter()
+                    .enumerate()
+                    .take(step.end)
+                    .skip(i + 1)
+                    .filter(|(_, el)| is_effective(el))
+                    .take_while(|(_, el)| indent(el) > env_indent)
+                {
+                    if let Some((name, _)) = strip_comment(el).trim().split_once(':') {
+                        if let Some(why) = env_name_problem(name.trim()) {
+                            return Some(format!("line {}: {why}", k + 1));
+                        }
+                    }
                 }
             }
             for banned in BANNED_IN_SIGNING_JOB {
@@ -1115,6 +1212,40 @@ mod signing_key_scope {
             });
             if refs.is_empty() && !holds_environment {
                 continue;
+            }
+            for i in job.lines.clone().filter(|&i| !in_step(i)) {
+                let l = lines[i];
+                if !is_effective(l) || indent(l) != job.key_indent {
+                    continue;
+                }
+                let t = strip_comment(l).trim();
+                if let Some(key) = BANNED_JOB_KEYS.iter().find(|k| t.starts_with(**k)) {
+                    out.push(format!(
+                        "job {}: line {}: sets {key} in a signing job",
+                        job.name,
+                        i + 1
+                    ));
+                }
+                if let Some(runner) = t.strip_prefix("runs-on:") {
+                    if !runner.trim().starts_with("ubuntu-") {
+                        out.push(format!(
+                            "job {}: line {}: signing job must run on a GitHub-hosted ubuntu runner",
+                            job.name,
+                            i + 1
+                        ));
+                    }
+                }
+            }
+            for (i, l) in lines.iter().enumerate().take(jobs_at) {
+                let t = strip_comment(l);
+                if indent(l) == 0 && (t.starts_with("defaults:") || t.starts_with("env:")) {
+                    out.push(format!(
+                        "line {}: workflow-level {} reaches the signing job {}",
+                        i + 1,
+                        t.trim_end_matches(':'),
+                        job.name
+                    ));
+                }
             }
             for step in &job.steps {
                 if let Some(why) = signing_step_problem(&lines, step) {
@@ -1264,21 +1395,9 @@ fn no_other_workflow_references_signing_material() {
             continue;
         }
         let text = fs::read_to_string(&path).expect("read workflow");
-        for (i, l) in text.lines().enumerate() {
-            let low: String = l
-                .to_ascii_lowercase()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if signing_key_scope::references_signing_secret(l)
-                && (low.contains("release_signing_key")
-                    || low.contains("secrets[")
-                    || low.contains("(secrets")
-                    || low.contains("secrets:inherit"))
-            {
-                hits.push(format!("{name}:{}: {}", i + 1, l.trim()));
-            }
-        }
+        hits.extend(signing_key_scope::other_workflow_secret_problems(
+            name, &text,
+        ));
     }
     assert!(
         hits.is_empty(),
@@ -1302,7 +1421,7 @@ jobs:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
           set -euo pipefail
-          got=$(sha256sum signer-bin/sign-manifest | awk '{print $1}')
+          got=$(sha256sum signer-bin/sign-manifest | cut -d' ' -f1)
           if [ \"$got\" != \"x\" ]; then
             echo \"mismatch; got $got\"
             exit 1
@@ -1453,9 +1572,17 @@ fn signing_job_allowlist_closes_review_gaps() {
     };
     let v = |s: &str| signing_key_scope::violations(s);
     let clean = "got=$(sha256sum signer-bin/sign-manifest | cut -d' ' -f1)";
-    assert!(v(&job("", "", clean)).is_empty(), "{:?}", v(&job("", "", clean)));
+    assert!(
+        v(&job("", "", clean)).is_empty(),
+        "{:?}",
+        v(&job("", "", clean))
+    );
     let out = "echo \"has=1\" >> \"$GITHUB_OUTPUT\"";
-    assert!(v(&job("", "", out)).is_empty(), "{:?}", v(&job("", "", out)));
+    assert!(
+        v(&job("", "", out)).is_empty(),
+        "{:?}",
+        v(&job("", "", out))
+    );
     for run in [
         "got=$(sha256sum x | awk 'BEGIN{system(\"id\")}')",
         "echo x > signer-bin/sign-manifest",
@@ -1472,21 +1599,41 @@ fn signing_job_allowlist_closes_review_gaps() {
         "    container: ubuntu:24.04\n",
         "    services:\n      db:\n        image: x\n",
     ] {
-        assert!(!v(&job(extra, "", clean)).is_empty(), "must catch job key: {extra}");
+        assert!(
+            !v(&job(extra, "", clean)).is_empty(),
+            "must catch job key: {extra}"
+        );
     }
     let self_hosted = job("", "", clean).replace("runs-on: ubuntu-latest", "runs-on: self-hosted");
-    assert!(!v(&self_hosted).is_empty(), "a persistent runner is shared with build jobs");
-    for name in ["BASH_ENV", "ENV", "PATH", "LD_LIBRARY_PATH", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES"] {
+    assert!(
+        !v(&self_hosted).is_empty(),
+        "a persistent runner is shared with build jobs"
+    );
+    for name in [
+        "BASH_ENV",
+        "ENV",
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
         let env = format!("          {name}: ./x\n");
-        assert!(!v(&job("", &env, clean)).is_empty(), "must catch step env {name}");
+        assert!(
+            !v(&job("", &env, clean)).is_empty(),
+            "must catch step env {name}"
+        );
     }
     let ok_env = "          GATED_SHA256: abc\n";
-    assert!(v(&job("", ok_env, clean)).is_empty(), "an ordinary env name is fine");
-    let wf_defaults = job("", "", clean).replace(
-        "jobs:\n",
-        "defaults:\n  run:\n    shell: perl {0}\njobs:\n",
+    assert!(
+        v(&job("", ok_env, clean)).is_empty(),
+        "an ordinary env name is fine"
     );
-    assert!(!v(&wf_defaults).is_empty(), "workflow defaults reach the signing job");
+    let wf_defaults =
+        job("", "", clean).replace("jobs:\n", "defaults:\n  run:\n    shell: perl {0}\njobs:\n");
+    assert!(
+        !v(&wf_defaults).is_empty(),
+        "workflow defaults reach the signing job"
+    );
 
     // Other workflows: any secret off the allowlist is signing material.
     let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
