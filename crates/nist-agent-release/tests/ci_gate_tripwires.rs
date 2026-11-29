@@ -4,7 +4,9 @@
 //! - The Rule-5 no-unwrap gate (`scripts/ci/check_no_unwraps.py`) must
 //!   actually scan this workspace's `crates/*/src` layout in full-scan
 //!   mode: a bare `.unwrap()` in a fixture production file is flagged,
-//!   and one inside an in-file `#[cfg(test)] mod` is not.
+//!   and one inside an in-file `#[cfg(test)] mod` is not. Scanning
+//!   resumes after the test module (inline or external declaration), so
+//!   production code placed after tests is still checked.
 //! - The TLA+ workflow fetches a pinned `tla2tools.jar` tag and
 //!   checksum-verifies it (never `releases/latest`).
 //! - Private-key and token buffers stay on the zeroize path.
@@ -108,6 +110,68 @@ fn unwrap_gate_ignores_unwrap_inside_in_file_test_module() {
     assert_eq!(
         code, 0,
         "test-module unwraps are not production code; got {code}: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+/// Assert the gate flags exactly one violation, at `crates/demo/src/lib.rs:<line>`.
+fn assert_flags_only_line(root: &Path, line: usize, why: &str) {
+    let (code, log) = run_unwrap_gate(root);
+    assert_eq!(code, 1, "{why}; got {code}: {log}");
+    assert!(
+        log.contains(&format!("crates/demo/src/lib.rs:{line}:")),
+        "{why}: violation must cite line {line}: {log}"
+    );
+    assert!(
+        log.contains("=== rust: 1 violations ==="),
+        "{why}: only the production unwrap may be flagged: {log}"
+    );
+}
+
+#[test]
+fn unwrap_gate_resumes_after_inline_test_module() {
+    // Rust does not require tests last: production code after an inline
+    // test module is still production code and must be scanned.
+    let root = unwrap_gate_fixture(
+        "after-inline",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(Some(1).unwrap(), 1);\n    }\n}\n\npub fn parse(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
+    );
+    assert_flags_only_line(
+        &root,
+        10,
+        "a production unwrap after an inline test module must be flagged",
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_resumes_after_external_test_module_declaration() {
+    // `#[cfg(test)] mod tests;` declares a module in another file; it has
+    // no body here, so nothing after it in this file is test code.
+    let root = unwrap_gate_fixture(
+        "after-external",
+        "#[cfg(test)]\nmod tests;\n\npub fn parse(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
+    );
+    assert_flags_only_line(
+        &root,
+        5,
+        "a production unwrap after an external test module declaration must be flagged",
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_test_module_end_ignores_braces_in_strings_and_comments() {
+    // An unbalanced `{` inside a string, char or comment in the test
+    // module must not keep the gate "inside tests" for the rest of the file.
+    let root = unwrap_gate_fixture(
+        "braces",
+        "#[cfg(test)]\nmod tests {\n    // {\n    /* { */\n    const S: &str = \"{\\\"{\";\n    const R: &str = r#\"{\"#;\n    const C: char = '{';\n    fn f<'a>(x: &'a str) -> &'a str { x }\n    #[test]\n    fn t() {\n        assert_eq!(Some(1).unwrap(), 1);\n    }\n}\n\npub fn parse(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
+    );
+    assert_flags_only_line(
+        &root,
+        16,
+        "braces in literals and comments must not extend the test module",
     );
     fs::remove_dir_all(&root).expect("clean fixture");
 }
