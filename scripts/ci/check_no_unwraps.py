@@ -291,40 +291,255 @@ def _symlink_component(path: Path) -> bool:
     return False
 
 
-# `path = "..."` inside any attribute (`#[path = ..]`, `#[cfg_attr(.., path
-# = ..)]`) and `include!("...")` pull other files into the crate. Found on
-# the masked code (so text in comments and strings does not count); the
-# literal itself is read from the raw text at the same offset.
-RUST_STR_LIT_RE = re.compile(r'\s*r?(#*)"')
+# ── files pulled into the crate ────────────────────────────────────
+#
+# `#[path = "..."]` (also inside `cfg_attr`), `include!("...")` and plain
+# `mod name;` declarations pull other files into the crate, possibly from
+# outside the scan roots or under a name the exclusions skip. The gate
+# follows them from production code (references inside a `#[cfg(test)]
+# mod` are test-only). A `path`/`include!` it cannot resolve to exactly
+# one string literal naming an existing file is itself a violation: the
+# gate fails closed rather than guess.
+
+RUST_ATTR_OPEN_RE = re.compile(r"#\s*!?\s*\[")
+RUST_PATH_KEY_RE = re.compile(r"\bpath\s*=")
+RUST_INCLUDE_RE = re.compile(r"\binclude\s*!\s*([(\[{])")
+RUST_INLINE_MOD_RE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*\{")
+RUST_MOD_DECL_RE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*;")
+# A `use` that names the `include` macro (e.g. `use std::include as g;`)
+# lets it be invoked under another name the scan cannot follow.
+RUST_USE_INCLUDE_RE = re.compile(r"\buse\b[^;]*\binclude\b")
+CLOSER = {"(": ")", "[": "]", "{": "}"}
+MOD_RS_NAMES = ("lib.rs", "main.rs", "mod.rs")
 
 
-def _referenced_files(path: Path, text: str, code: str) -> list[tuple[int, Path]]:
-    """`(offset, file)` for every file named by a `path = "..."` attribute
-    or `include!("...")` in `path`, resolved relative to its directory
-    (and, for a non-mod.rs file, also relative to its module directory,
-    as rustc does)."""
-    out: list[tuple[int, Path]] = []
-    # No trailing \s* here: masking blanks the literal to spaces, so the
-    # whitespace before it is skipped on the raw text instead.
-    for m in re.finditer(r"\bpath\s*=|\binclude\s*!\s*\(", code):
-        st = m.end()
-        lm = RUST_STR_LIT_RE.match(text, st)
-        if not lm:
-            continue
-        close = '"' + lm.group(1)
-        end = text.find(close, lm.end())
+def _match_bracket(code: str, open_pos: int) -> int:
+    """Index of the bracket closing the one at `open_pos` in masked code,
+    or len(code) when unbalanced."""
+    opener = code[open_pos]
+    closer = CLOSER[opener]
+    depth = 0
+    for k in range(open_pos, len(code)):
+        if code[k] == opener:
+            depth += 1
+        elif code[k] == closer:
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(code)
+
+
+def _skip_trivia(text: str, i: int) -> int:
+    """Skip whitespace and (nested) comments in raw text."""
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            break
+    return i
+
+
+_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "0": "\0", "'": "'", '"': '"'}
+
+
+def _read_str_literal(text: str, i: int) -> tuple[str, int] | None:
+    """Decode a Rust string literal (`"..."` with escapes, or raw
+    `r#*"..."#*`) starting at raw offset `i`; return (value, end) or None
+    when there is no plain string literal there."""
+    n = len(text)
+    if text.startswith("r", i):
+        j = i + 1
+        while j < n and text[j] == "#":
+            j += 1
+        if j >= n or text[j] != '"':
+            return None
+        close = '"' + "#" * (j - i - 1)
+        end = text.find(close, j + 1)
         if end < 0:
+            return None
+        return text[j + 1:end], end + len(close)
+    if i >= n or text[i] != '"':
+        return None
+    out: list[str] = []
+    j = i + 1
+    while j < n:
+        c = text[j]
+        if c == '"':
+            return "".join(out), j + 1
+        if c != "\\":
+            out.append(c)
+            j += 1
             continue
-        value = text[lm.end():end]
-        bases = [path.parent]
-        if path.name not in ("mod.rs", "lib.rs", "main.rs"):
-            bases.append(path.parent / path.stem)
-        for base in bases:
-            cand = Path(os.path.abspath(base / value))
-            if cand.exists() or cand.is_symlink():
-                out.append((m.start(), cand))
+        e = text[j + 1:j + 2]
+        if e in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[e])
+            j += 2
+        elif e == "x" and re.fullmatch(r"[0-7][0-9a-fA-F]", text[j + 2:j + 4]):
+            out.append(chr(int(text[j + 2:j + 4], 16)))
+            j += 4
+        elif e == "u":
+            m = re.match(r"\{([0-9a-fA-F_]{1,8})\}", text[j + 2:])
+            if not m:
+                return None
+            out.append(chr(int(m.group(1).replace("_", ""), 16)))
+            j += 2 + m.end()
+        elif e == "\n":
+            j = j + 2
+            while j < n and text[j].isspace():
+                j += 1
+        else:
+            return None
+    return None
+
+
+def _single_literal(text: str, i: int, terminators: str) -> str | None:
+    """The value when raw text at `i` is exactly one string literal
+    (comments and whitespace allowed around it) followed by one of
+    `terminators`; otherwise None."""
+    i = _skip_trivia(text, i)
+    lit = _read_str_literal(text, i)
+    if lit is None:
+        return None
+    value, end = lit
+    end = _skip_trivia(text, end)
+    if end < len(text) and text[end] in terminators:
+        return value
+    return None
+
+
+def _module_dir(path: Path, roots: set[Path]) -> Path:
+    """Directory a file's child modules live in: its own directory for
+    mod-rs files (lib.rs, main.rs, mod.rs, any crate root such as
+    src/bin/*.rs or a Cargo target path), else `<dir>/<stem>`."""
+    if (
+        path.name in MOD_RS_NAMES
+        or path in roots
+        or (path.parent.name == "bin" and path.parent.parent.name == "src")
+    ):
+        return path.parent
+    return path.parent / path.stem
+
+
+def _references(
+    path: Path,
+    text: str,
+    code: str,
+    spans: list[tuple[int, int]],
+    roots: set[Path],
+) -> list[tuple[int, Path | None, str]]:
+    """(offset, file or None, problem) for every file this file's
+    production code pulls in. `file` is None when the reference cannot be
+    resolved; `problem` then says why."""
+    def in_tests(pos: int) -> bool:
+        return any(s <= pos < e for s, e in spans)
+
+    inline = []
+    for m in RUST_INLINE_MOD_RE.finditer(code):
+        brace = m.end() - 1
+        inline.append((brace, _match_bracket(code, brace), m.group(1)))
+
+    def nest(pos: int) -> list[str]:
+        return [name for o, c, name in sorted(inline) if o < pos < c]
+
+    def existing(cand: Path) -> Path | None:
+        cand = Path(os.path.abspath(cand))
+        return cand if (cand.is_file() or cand.is_symlink()) else None
+
+    out: list[tuple[int, Path | None, str]] = []
+    # path = "..." inside attributes
+    for am in RUST_ATTR_OPEN_RE.finditer(code):
+        a_open = am.end() - 1
+        a_close = _match_bracket(code, a_open)
+        for pm in RUST_PATH_KEY_RE.finditer(code, a_open, a_close):
+            pos = pm.start()
+            if in_tests(pos):
+                continue
+            value = _single_literal(text, pm.end(), "],)")
+            if value is None:
+                out.append((pos, None, "path = is not a single string literal"))
+                continue
+            names = nest(pos)
+            base = path.parent if not names else _module_dir(path, roots).joinpath(*names)
+            target = existing(base / value)
+            out.append((pos, target, "" if target else f"path target {value!r} not found"))
+    # include!(...)
+    for im in RUST_INCLUDE_RE.finditer(code):
+        pos = im.start()
+        if in_tests(pos):
+            continue
+        value = _single_literal(text, im.end(), CLOSER[im.group(1)])
+        if value is None:
+            out.append((pos, None, "include! argument is not a single string literal"))
+            continue
+        target = existing(path.parent / value)
+        out.append((pos, target, "" if target else f"include! target {value!r} not found"))
+    for um in RUST_USE_INCLUDE_RE.finditer(code):
+        if not in_tests(um.start()):
+            out.append((um.start(), None, "use of the include macro under another name"))
+    # mod name;  (default module file locations; a missing one is not an
+    # error: cargo would refuse to build, or a #[path] above names it)
+    for dm in RUST_MOD_DECL_RE.finditer(code):
+        pos = dm.start()
+        if in_tests(pos):
+            continue
+        base = _module_dir(path, roots).joinpath(*nest(pos))
+        name = dm.group(1)
+        for cand in (base / f"{name}.rs", base / name / "mod.rs"):
+            target = existing(cand)
+            if target:
+                out.append((pos, target, ""))
                 break
     return out
+
+
+CARGO_TARGET_HEADER_RE = re.compile(r"^\s*\[\[?\s*(lib|bin)\s*\]\]?\s*$")
+CARGO_PATH_RE = re.compile(r"""^\s*path\s*=\s*["']([^"']+)["']""")
+
+
+def cargo_target_roots() -> set[Path]:
+    """Source files named by `path = ...` in `[lib]` and `[[bin]]`
+    sections of the workspace's Cargo.toml files (crate roots that may sit
+    outside src/ under test-looking names)."""
+    tomls = [PROJECT_ROOT / "Cargo.toml"]
+    for d in RUST_PROD_DIRS:
+        root = PROJECT_ROOT / d
+        if root.is_dir() and not root.is_symlink():
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = [n for n in dirnames if n != "target"]
+                if "Cargo.toml" in filenames:
+                    tomls.append(Path(dirpath) / "Cargo.toml")
+    roots: set[Path] = set()
+    for toml in tomls:
+        if not toml.is_file():
+            continue
+        section = None
+        for line in toml.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lstrip().startswith("["):
+                m = CARGO_TARGET_HEADER_RE.match(line)
+                section = m.group(1) if m else None
+                continue
+            if section:
+                m = CARGO_PATH_RE.match(line)
+                if m:
+                    roots.add(Path(os.path.abspath(toml.parent / m.group(1))))
+    return roots
+
+
+# Set by main(): a full scan also queues the Cargo target roots.
+FULL_SCAN = True
 
 
 def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
@@ -338,11 +553,15 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     the tree, and no code hides behind a link the walk does not follow.
     """
     violations: list[tuple[Path, int, str]] = []
+    roots = cargo_target_roots()
     queue = [Path(os.path.abspath(f)) for f in files]
     done: set[Path] = set()  # scanned or reported; each file at most once
-    # Files pulled in by production code: scanned even under a name or
-    # directory the exclusions would otherwise skip.
+    # Files pulled in by production code, and Cargo target roots: scanned
+    # even under a name or directory the exclusions would otherwise skip.
     forced: set[Path] = set()
+    if FULL_SCAN:
+        forced |= roots
+        queue.extend(sorted(roots))
     while queue:
         path = queue.pop(0)
         if path in done:
@@ -365,10 +584,14 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
         code = mask_rust(text, comments)
         spans = test_module_spans(code)
         # Files this production code pulls in are compiled into the crate
-        # too, even outside the scan roots or under an excluded name: scan
-        # them. References made inside a #[cfg(test)] mod are test-only.
-        for pos, ref in _referenced_files(path, text, code):
-            if any(s <= pos < e for s, e in spans):
+        # too (see _references): scan them, and report what cannot be
+        # resolved.
+        for pos, ref, problem in _references(path, text, code, spans, roots):
+            if ref is None:
+                i = code.count("\n", 0, pos)
+                violations.append(
+                    (path, i + 1, f"unresolved file reference ({problem}); fails closed")
+                )
                 continue
             forced.add(ref)
             if ref not in done:
@@ -442,6 +665,8 @@ def main() -> int:
             return 0
         if a == "--files":
             explicit_files = args[i + 1:]
+            global FULL_SCAN
+            FULL_SCAN = False
             break
         if a == "--lang":
             languages = args[i + 1].split(",")
