@@ -68,6 +68,15 @@ fn unwrap_gate_fixture(tag: &str, lib_rs: &str) -> PathBuf {
     dir
 }
 
+/// Write an extra file into a fixture, creating parent directories.
+fn write_fixture_file(root: &Path, rel: &str, body: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mk fixture dir");
+    }
+    fs::write(path, body).expect("write fixture file");
+}
+
 fn run_unwrap_gate(root: &Path) -> (i32, String) {
     let out = Command::new("python3")
         .arg(root.join("scripts/ci/check_no_unwraps.py"))
@@ -238,6 +247,92 @@ fn unwrap_gate_pragma_counts_only_in_a_comment() {
         "the commented pragma line must stay exempt: {log}"
     );
     fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_treats_external_test_module_files_as_tests() {
+    // `#[cfg(test)] mod tests;` puts tests.rs (and its own submodules) in
+    // the test build only; a plain `mod prod;` sibling stays production,
+    // and so does a file a production `#[path]` module reuses.
+    let root = unwrap_gate_fixture(
+        "ext-files",
+        "mod prod;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod shared_t;\n#[path = \"shared_t.rs\"]\nmod shared;\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/src/tests.rs",
+        "mod helpers;\n#[test]\nfn t() {\n    assert_eq!(Some(1).unwrap(), 1);\n}\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/src/tests/helpers.rs",
+        "pub fn h() -> u32 {\n    Some(2).unwrap()\n}\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/src/prod.rs",
+        "pub fn p(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/src/shared_t.rs",
+        "pub fn s(s: &str) -> u32 {\n    s.parse::<u32>().unwrap()\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "production siblings must be flagged; got {code}: {log}"
+    );
+    assert!(
+        log.contains("crates/demo/src/prod.rs:2:")
+            && log.contains("crates/demo/src/shared_t.rs:2:"),
+        "prod.rs and the #[path]-reused file must be flagged: {log}"
+    );
+    assert!(
+        log.contains("=== rust: 2 violations ==="),
+        "tests.rs and tests/helpers.rs are test-only: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_allows_attributes_between_cfg_test_and_mod() {
+    let root = unwrap_gate_fixture(
+        "attrs",
+        "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(Some(1).unwrap(), 1);\n    }\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 0,
+        "a cfg(test) module with extra attributes is test code; got {code}: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[cfg(unix)]
+#[test]
+fn unwrap_gate_fails_closed_on_a_symlink_out_of_the_checkout() {
+    // A PR-controlled symlink under crates/ must not make CI read (and
+    // print) a file outside the checkout.
+    let root = unwrap_gate_fixture("symlink", "pub fn one() -> u32 {\n    1\n}\n");
+    let outside = root.with_extension("outside.rs");
+    fs::write(&outside, "let secret_marker = x.unwrap();\n").expect("write outside file");
+    std::os::unix::fs::symlink(&outside, root.join("crates/demo/src/linked.rs")).expect("symlink");
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "an escaping symlink must fail the gate; got {code}: {log}"
+    );
+    assert!(
+        log.contains("crates/demo/src/linked.rs") && log.contains("outside the checkout"),
+        "the gate must name the link: {log}"
+    );
+    assert!(
+        !log.contains("secret_marker"),
+        "the gate must not print content from outside the checkout: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+    fs::remove_file(&outside).expect("clean outside file");
 }
 
 #[test]
