@@ -454,6 +454,11 @@ fn unwrap_gate_path_and_include_fail_closed() {
         ),
         ("missing-mod-file", "pub mod gone;\n", 1),
         (
+            "tt-forwarded-mod",
+            "macro_rules! emit {\n    ($($t:tt)*) => {\n        $($t)*;\n    };\n}\nemit!(pub mod h);\n",
+            6,
+        ),
+        (
             "macro-body-mod",
             "macro_rules! decl {\n    () => {\n        pub mod h;\n    };\n}\n",
             3,
