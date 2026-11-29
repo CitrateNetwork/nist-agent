@@ -66,10 +66,17 @@ def is_excluded_rust(rel: str) -> bool:
     return any(p.search(rel) for p in RUST_EXCLUDE_PATTERNS)
 
 
-def has_allow_pragma(line: str) -> bool:
-    """Explicit pragma for a justified exception: `// allow-unwrap: <reason>`
-    on the same line. The reason is required but not parsed here; code
-    review enforces.
+ALLOW_PRAGMA = "// allow-unwrap:"
+
+
+def has_allow_pragma(
+    text: str, line_start: int, line_end: int, comments: list[tuple[int, int]]
+) -> bool:
+    """Explicit pragma for a justified exception: a `// allow-unwrap: <reason>`
+    line comment on the same line. It counts only when it is a real comment
+    (from `mask_rust`'s comment spans), never the same text inside a string
+    literal. The reason is required but not parsed here; code review
+    enforces.
 
     There is deliberately no "`#[cfg(test)]` on the line above" exemption:
     that attribute gates only the item it is attached to, so a line-based
@@ -77,7 +84,10 @@ def has_allow_pragma(line: str) -> bool:
     lives in `#[cfg(test)] mod` items (excluded by span), in `tests/`, or
     carries this pragma.
     """
-    return "// allow-unwrap:" in line
+    return any(
+        line_start <= cs < line_end and text.startswith(ALLOW_PRAGMA, cs)
+        for cs, _ in comments
+    )
 
 
 def _is_ident_char(c: str) -> bool:
@@ -93,7 +103,7 @@ def _starts_raw_prefix(text: str, i: int) -> bool:
     return k < 0 or not _is_ident_char(text[k])
 
 
-def mask_rust(text: str) -> str:
+def mask_rust(text: str, comments: list[tuple[int, int]] | None = None) -> str:
     """Return `text` with comments, string literals and char literals
     replaced by spaces, keeping every newline (so line numbers and the
     line count are unchanged). Only code tokens such as braces, `mod`
@@ -103,6 +113,9 @@ def mask_rust(text: str) -> str:
     multi-line), raw strings `r"..."` / `r#"..."#` (and `b`/`c`
     prefixes, which are identifier characters before the quote), char
     literals (`'{'`, `'\\''`, `'\\u{7b}'`) versus lifetimes (`'a`).
+
+    When `comments` is given, the half-open span of every comment is
+    appended to it.
     """
     out = list(text)
     n = len(text)
@@ -119,6 +132,8 @@ def mask_rust(text: str) -> str:
         if c == "/" and nxt == "/":
             j = text.find("\n", i)
             j = n if j == -1 else j
+            if comments is not None:
+                comments.append((i, j))
             blank(i, j)
             i = j
         elif c == "/" and nxt == "*":
@@ -130,6 +145,8 @@ def mask_rust(text: str) -> str:
                     depth, j = depth - 1, j + 2
                 else:
                     j += 1
+            if comments is not None:
+                comments.append((i, j))
             blank(i, j)
             i = j
         elif c == "r" and nxt in ('"', "#") and _starts_raw_prefix(text, i):
@@ -153,7 +170,7 @@ def mask_rust(text: str) -> str:
             i = j + 1
         elif c == "'":
             if nxt == "\\":
-                j = i + 2
+                j = i + 1  # at the backslash: skip each escape pair
                 while j < n and text[j] != "'" and text[j] != "\n":
                     j += 2 if text[j] == "\\" else 1
                 blank(i, j + 1)
@@ -242,19 +259,23 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        code = mask_rust(text)
+        comments: list[tuple[int, int]] = []
+        code = mask_rust(text, comments)
         # Split on "\n" only: mask_rust keeps exactly the "\n" characters
         # (and every other character's position), so raw and masked lines
         # line up. str.splitlines would also split on form feeds or U+2028
         # inside literals, which masking blanks.
         lines = text.split("\n")
+        line_starts = [0]
+        for ln in lines:
+            line_starts.append(line_starts[-1] + len(ln) + 1)
         spans = test_module_spans(code)
         for m in RUST_UNWRAP_RE.finditer(code):
             pos = m.start()
             if any(s <= pos < e for s, e in spans):
                 continue
             i = code.count("\n", 0, pos)
-            if has_allow_pragma(lines[i]):
+            if has_allow_pragma(text, line_starts[i], line_starts[i + 1], comments):
                 continue
             violations.append((path, i + 1, lines[i].strip()))
     return violations
