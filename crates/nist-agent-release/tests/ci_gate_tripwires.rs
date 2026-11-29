@@ -398,6 +398,124 @@ fn unwrap_gate_follows_path_and_include_targets_outside_the_scan_roots() {
 }
 
 #[test]
+fn unwrap_gate_path_and_include_fail_closed() {
+    // Each case pulls crates/demo/tests/h.rs (an excluded integration-test
+    // path) into the library. Either the gate resolves the reference and
+    // scans h.rs, or it cannot and reports the reference itself: it never
+    // passes silently.
+    let h = "pub fn h(o: Option<u8>) -> u8 { o.unwrap() }\n";
+    let resolved = [
+        (
+            "comment-path",
+            "#[path = /* c */ \"../tests/h.rs\"]\npub mod h;\n",
+        ),
+        (
+            "comment-include",
+            "pub mod h {\n    include!(/* c */ \"../tests/h.rs\");\n}\n",
+        ),
+        (
+            "escaped-path",
+            "#[path = \"../tests/h\\x2ers\"]\npub mod h;\n",
+        ),
+        (
+            "bracket-include",
+            "pub mod h {\n    include![\"../tests/h.rs\"];\n}\n",
+        ),
+        (
+            "nested-path",
+            "pub mod a {\n    #[path = \"../../tests/h.rs\"]\n    pub mod h;\n}\n",
+        ),
+    ];
+    for (tag, lib) in resolved {
+        let root = unwrap_gate_fixture(tag, lib);
+        write_fixture_file(&root, "crates/demo/tests/h.rs", h);
+        write_fixture_file(&root, "crates/demo/src/a/keep.rs", "pub fn k() {}\n");
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(code, 1, "{tag}: h.rs must be scanned; got {code}: {log}");
+        assert!(log.contains("crates/demo/tests/h.rs:1:"), "{tag}: {log}");
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+    let unresolved = [
+        (
+            "concat-include",
+            "pub mod h {\n    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/tests/h.rs\"));\n}\n",
+            2,
+        ),
+        (
+            "macro-include",
+            "macro_rules! inc {\n    ($p:literal) => {\n        include!($p);\n    };\n}\npub mod h {\n    inc!(\"../tests/h.rs\");\n}\n",
+            3,
+        ),
+        ("missing-path", "#[path = \"../tests/nope.rs\"]\npub mod h;\n", 1),
+        (
+            "cfg-attr-concat",
+            "#[cfg_attr(all(), path = concat!(\"../tests/\", \"h.rs\"))]\npub mod h;\n",
+            1,
+        ),
+    ];
+    for (tag, lib, line) in unresolved {
+        let root = unwrap_gate_fixture(tag, lib);
+        write_fixture_file(&root, "crates/demo/tests/h.rs", h);
+        let (code, log) = run_unwrap_gate(&root);
+        assert_eq!(
+            code, 1,
+            "{tag}: an unresolved reference must fail; got {code}: {log}"
+        );
+        assert!(
+            log.contains(&format!("crates/demo/src/lib.rs:{line}:")) && log.contains("unresolved"),
+            "{tag}: the reference must be reported at line {line}: {log}"
+        );
+        fs::remove_dir_all(&root).expect("clean fixture");
+    }
+    // An ordinary `path` binding is not an attribute and is not reported.
+    let root = unwrap_gate_fixture(
+        "path-binding",
+        "pub fn p() -> &'static str {\n    let path = \"x\";\n    path\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 0,
+        "a `let path` binding is not a reference; got {code}: {log}"
+    );
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
+fn unwrap_gate_scans_cargo_target_roots_and_their_modules() {
+    // Cargo targets can live outside src/ under test-looking names; the
+    // target file and the modules it declares are production code.
+    let root = unwrap_gate_fixture("cargo-targets", "pub fn one() -> u32 {\n    1\n}\n");
+    write_fixture_file(
+        &root,
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n\n[lib]\npath = \"lib.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"tests/tool.rs\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+    );
+    write_fixture_file(&root, "crates/demo/lib.rs", "pub mod helper_test;\n");
+    write_fixture_file(
+        &root,
+        "crates/demo/helper_test.rs",
+        "pub fn h(o: Option<u8>) -> u8 {\n    o.unwrap()\n}\n",
+    );
+    write_fixture_file(
+        &root,
+        "crates/demo/tests/tool.rs",
+        "fn main() {\n    let o: Option<u8> = None;\n    o.unwrap();\n}\n",
+    );
+    let (code, log) = run_unwrap_gate(&root);
+    assert_eq!(
+        code, 1,
+        "cargo target roots must be scanned; got {code}: {log}"
+    );
+    for rel in [
+        "crates/demo/helper_test.rs:2:",
+        "crates/demo/tests/tool.rs:3:",
+    ] {
+        assert!(log.contains(rel), "{rel} must be flagged: {log}");
+    }
+    fs::remove_dir_all(&root).expect("clean fixture");
+}
+
+#[test]
 fn unwrap_gate_attribute_lines_must_be_a_single_attribute() {
     // A line that starts with `#[` and ends with `]` but carries an item
     // in between is not an attribute line; the module after it is not
