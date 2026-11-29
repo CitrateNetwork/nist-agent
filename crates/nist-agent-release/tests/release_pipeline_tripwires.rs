@@ -813,7 +813,6 @@ mod signing_key_scope {
         "false",
         "fi",
         "sha256sum",
-        "cut",
         "chmod",
         "./signer-bin/sign-manifest",
     ];
@@ -823,7 +822,7 @@ mod signing_key_scope {
 
     /// Strings that, anywhere in such a job, could change what later
     /// steps execute or run code outside the allowlist.
-    const BANNED_IN_SIGNING_JOB: &[&str] = &["GITHUB_ENV", "GITHUB_PATH", "LD_PRELOAD", "`"];
+    const BANNED_IN_SIGNING_JOB: &[&str] = &["GITHUB_ENV", "GITHUB_PATH", "LD_PRELOAD", "`", "${!"];
 
     /// Secrets other workflows may use: the deploy keys, the job token
     /// and the claim grader's API keys. Anything else outside release.yml
@@ -931,18 +930,36 @@ mod signing_key_scope {
             .filter(|(_, l)| references_secret_outside(l, OTHER_WORKFLOW_SECRETS))
             .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
             .collect();
-        // The signing environment belongs to release.yml alone.
+        // The signing environment belongs to release.yml alone. Names are
+        // case-insensitive to GitHub; an expression could evaluate to it.
         for (i, l) in lines.iter().enumerate() {
             let t = strip_comment(l).trim();
-            let env_value = t.strip_prefix("environment:").map(str::trim);
-            let named = env_value == Some("")
-                && lines.get(i + 1).is_some_and(|n| {
-                    strip_comment(n).trim().trim_start_matches("name:").trim() == "release"
-                        && strip_comment(n).trim().starts_with("name:")
-                });
-            let unquoted = |v: &str| v.trim_matches(|c| c == '"' || c == '\'').to_string();
-            if named || env_value.is_some_and(|v| unquoted(v) == "release") {
-                out.push(format!("{name}:{}: uses the release environment", i + 1));
+            let Some(value) = t.strip_prefix("environment:").map(str::trim) else {
+                continue;
+            };
+            let mut names: Vec<String> = Vec::new();
+            if value.is_empty() {
+                let base = indent(l);
+                for n in lines[i + 1..]
+                    .iter()
+                    .filter(|n| is_effective(n))
+                    .take_while(|n| indent(n) > base)
+                {
+                    if let Some(v) = strip_comment(n).trim().strip_prefix("name:") {
+                        names.push(v.trim().to_string());
+                    }
+                }
+            } else {
+                names.push(value.to_string());
+            }
+            for n in names {
+                let bare = n.trim_matches(|c| c == '"' || c == '\'');
+                if bare.eq_ignore_ascii_case("release") || bare.contains("${{") {
+                    out.push(format!(
+                        "{name}:{}: uses the release environment (or an expression)",
+                        i + 1
+                    ));
+                }
             }
         }
         out
@@ -1044,6 +1061,21 @@ mod signing_key_scope {
         Ok((jobs_at, jobs))
     }
 
+    /// True iff line `i` is inside the step's `run:` block scalar.
+    fn in_run_block(lines: &[&str], step: &Range<usize>, i: usize) -> bool {
+        let Some(at) = step.clone().find(|&k| {
+            let t = lines[k].trim_start().trim_start_matches('-').trim_start();
+            t.starts_with("run:") && {
+                let r = t["run:".len()..].trim();
+                r.starts_with('|') || r.starts_with('>')
+            }
+        }) else {
+            return false;
+        };
+        let key_indent = indent(lines[at]);
+        i > at && (at + 1..=i).all(|k| lines[k].trim().is_empty() || indent(lines[k]) > key_indent)
+    }
+
     /// The shell text of a step's `run:` (block or inline), if any.
     fn run_script(lines: &[&str], step: &Range<usize>) -> Option<String> {
         let (at, rest) = step.clone().find_map(|i| {
@@ -1097,6 +1129,25 @@ mod signing_key_scope {
                 None if c == '$' && chars.get(i + 1) == Some(&'(') => {
                     segments.push(String::new());
                     i += 2;
+                    continue;
+                }
+                None if c == '$' && chars.get(i + 1) == Some(&'{') => {
+                    // A parameter expansion is one word, not a brace group.
+                    let close = chars[i..]
+                        .iter()
+                        .position(|&x| x == '}')
+                        .ok_or("unterminated ${")?;
+                    if let Some(seg) = segments.last_mut() {
+                        // Whitespace inside it does not split words.
+                        seg.extend(chars[i..=i + close].iter().map(|&x| {
+                            if x.is_whitespace() {
+                                '_'
+                            } else {
+                                x
+                            }
+                        }));
+                    }
+                    i += close + 1;
                     continue;
                 }
                 None if c == '<' => return Err("input redirection".into()),
@@ -1166,6 +1217,14 @@ mod signing_key_scope {
                     return Some(format!("line {}: sets {key}", i + 1));
                 }
             }
+            let yaml = strip_comment(t);
+            let alias = yaml.starts_with("<<")
+                || yaml
+                    .split_once(": ")
+                    .is_some_and(|(_, v)| v.trim_start().starts_with(['&', '*']));
+            if alias && !in_run_block(lines, step, i) {
+                return Some(format!("line {}: YAML anchor, alias or merge key", i + 1));
+            }
             if t.starts_with("env:") && strip_comment(t) != "env:" {
                 return Some(format!(
                     "line {}: env must be a block mapping in a signing job",
@@ -1198,6 +1257,17 @@ mod signing_key_scope {
             }
         }
         let script = run_script(lines, step)?;
+        // `set` prints every variable when bare; only the strict-mode
+        // form is allowed.
+        for seg in script.split(['\n', ';', '|', '&']) {
+            let seg = seg.trim();
+            if (seg == "set" || seg.starts_with("set ")) && seg != "set -euo pipefail" {
+                return Some(format!(
+                    "line {}: `{seg}` (only `set -euo pipefail`)",
+                    step.start + 1
+                ));
+            }
+        }
         match commands(&script) {
             Err(e) => Some(format!("line {}: {e}", step.start + 1)),
             Ok(cmds) => cmds
@@ -1216,7 +1286,14 @@ mod signing_key_scope {
             .filter_map(|i| {
                 let t = strip_comment(lines[i]).trim();
                 let (name, value) = t.split_once(':')?;
-                let boolean = value.contains("!= ''") || value.contains("== ''");
+                let v: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                let boolean = v
+                    .strip_prefix("${{secrets.")
+                    .and_then(|r| {
+                        r.strip_suffix("!=''}}")
+                            .or_else(|| r.strip_suffix("==''}}"))
+                    })
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
                 (!boolean && !name.contains(' ')).then(|| name.trim().to_string())
             })
             .collect()
@@ -1845,12 +1922,22 @@ fn signing_job_allowlist_closes_third_round_gaps() {
     }
     // The presence-flag exemption is the exact comparison only.
     let sneaky = "          K: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' && secrets.RELEASE_SIGNING_KEY_HEX || '' }}\n";
-    assert!(!v(&job(sneaky, "echo \"${K:0:32}\"")).is_empty(), "a key smuggled past the flag exemption");
+    assert!(
+        !v(&job(sneaky, "echo \"${K:0:32}\"")).is_empty(),
+        "a key smuggled past the flag exemption"
+    );
     let flag = "          HAS: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' }}\n";
     assert!(v(&job(flag, "echo \"has=$HAS\" >> \"$GITHUB_OUTPUT\"")).is_empty());
     // YAML anchors and merge keys.
-    for env in ["          <<: *e\n", "          X: &e y\n", "          Y: *e\n"] {
-        assert!(!v(&job(env, ok)).is_empty(), "must catch YAML alias/anchor: {env}");
+    for env in [
+        "          <<: *e\n",
+        "          X: &e y\n",
+        "          Y: *e\n",
+    ] {
+        assert!(
+            !v(&job(env, ok)).is_empty(),
+            "must catch YAML alias/anchor: {env}"
+        );
     }
     // The release environment, however spelled, belongs to release.yml.
     let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
