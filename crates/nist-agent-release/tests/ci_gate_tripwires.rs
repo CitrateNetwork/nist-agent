@@ -464,6 +464,11 @@ fn unwrap_gate_path_and_include_fail_closed() {
             6,
         ),
         (
+            "macro-body-semicolon-from-call",
+            "macro_rules! emit {\n    ($t:tt) => {\n        pub mod h $t\n    };\n}\n",
+            3,
+        ),
+        (
             "macro-body-mod",
             "macro_rules! decl {\n    () => {\n        pub mod h;\n    };\n}\n",
             3,
