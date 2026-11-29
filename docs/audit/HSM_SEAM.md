@@ -207,10 +207,12 @@ is the contract; the signer surface is the implementation.
        PKCS11_MODULE: /opt/yubihsm/libyubihsm_pkcs11.so
        PKCS11_PIN: ${{ secrets.PKCS11_PIN }}
        PKCS11_SLOT: ${{ secrets.PKCS11_SLOT_ID }}
+       GATED_SHA256: ${{ needs.repro-compare.outputs.gated_sha256 }}
      run: |
        ./signer-bin/sign-manifest \
          --input manifest/release.manifest.toml \
-         --out manifest/release.manifest.toml
+         --out manifest/release.manifest.toml \
+         --expect "bin/citrate-agent=$GATED_SHA256"
    ```
 
 8. **Remove the "pre-release / not for production" warning**

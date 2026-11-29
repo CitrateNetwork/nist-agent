@@ -1211,6 +1211,46 @@ fn signer_is_built_alone_and_verified_where_it_runs() {
     );
 }
 
+/// The manifest the sign job signs is written by the build job, which
+/// runs workspace code. The signer must be told the reproducibility-gate
+/// hash (from repro-compare, which runs no repository code) and refuse a
+/// manifest whose binary entry differs.
+#[test]
+fn signer_binds_the_manifest_to_the_gate_hash() {
+    let wf = release_workflow();
+    assert!(
+        wf.contains("gated_sha256: ${{ steps.compare.outputs.gated_sha256 }}"),
+        "repro-compare must export the gate hash"
+    );
+    let sign_at = wf.find("\n  sign:\n").expect("sign job");
+    let sign = &wf[sign_at
+        ..wf[sign_at + 1..]
+            .find("\n  publish:")
+            .map(|i| i + sign_at + 1)
+            .unwrap_or(wf.len())];
+    assert!(
+        sign.contains("needs: [repro-compare, build, build-signer]"),
+        "sign needs repro-compare"
+    );
+    assert!(
+        sign.contains("GATED_SHA256: ${{ needs.repro-compare.outputs.gated_sha256 }}"),
+        "the sign step takes the gate hash from repro-compare, not from the build job"
+    );
+    assert!(
+        sign.contains(r#"--expect "bin/citrate-agent=$GATED_SHA256""#),
+        "the signer is passed --expect bin/citrate-agent=<gate hash>"
+    );
+    assert!(
+        !sign.contains("needs.build.outputs.gated_sha256"),
+        "the build job must not supply the hash the signer checks"
+    );
+    let signer = read_repo_file("scripts/release/src/main.rs");
+    assert!(
+        signer.contains("required = true") && signer.contains("require_artifact_sha256"),
+        "sign-manifest must require --expect and check it before signing"
+    );
+}
+
 /// The signing secret is referenced by release.yml only; no other
 /// workflow may name it or reach secrets dynamically.
 #[test]

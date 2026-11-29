@@ -55,6 +55,11 @@ pub enum ReleaseError {
         observed_hex: String,
     },
 
+    /// The manifest lists the same artifact path more than once, so a
+    /// hash bound to that path would not pin the entry a verifier reads.
+    #[error("artifact listed more than once in the manifest: {path}")]
+    DuplicateArtifact { path: String },
+
     /// An egress activation directive arrived but its
     /// SecurityOfficer signature did not verify. The harness
     /// keeps egress disabled and surfaces this error.

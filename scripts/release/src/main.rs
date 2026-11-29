@@ -32,6 +32,14 @@ struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
 
+    /// `<path>=<sha256>` the manifest must list (exactly once, with
+    /// that hash) before it is signed; at least one is required. The
+    /// release workflow passes the reproducibility-gate hash of
+    /// `bin/citrate-agent`, so a manifest written by a compromised build
+    /// step cannot attest to a different binary.
+    #[arg(long = "expect", value_name = "PATH=SHA256", required = true)]
+    expect: Vec<String>,
+
     /// Hex-encoded Ed25519 secret key (32 bytes, 64 hex chars).
     /// Defaults to env var RELEASE_SIGNING_KEY_HEX.
     #[arg(long, env = "RELEASE_SIGNING_KEY_HEX")]
@@ -47,6 +55,17 @@ fn main() -> Result<()> {
         .with_context(|| format!("read input {}", args.input.display()))?;
     let mut manifest = ReleaseManifest::from_toml(&toml_in)
         .with_context(|| format!("parse input {}", args.input.display()))?;
+
+    // Refuse before touching the key or writing anything.
+    for spec in &args.expect {
+        let (path, sha) = spec
+            .split_once('=')
+            .filter(|(p, s)| !p.is_empty() && !s.is_empty())
+            .with_context(|| format!("--expect {spec:?}: want PATH=SHA256"))?;
+        manifest
+            .require_artifact_sha256(path, sha)
+            .with_context(|| format!("refusing to sign: --expect {path}"))?;
+    }
 
     let out_path = args.out.unwrap_or_else(|| args.input.clone());
 

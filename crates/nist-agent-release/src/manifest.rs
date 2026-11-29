@@ -172,6 +172,50 @@ impl ReleaseManifest {
         Ok(s.into_bytes())
     }
 
+    /// Require that the manifest lists `path` exactly once and that its
+    /// sha256 equals `expected_hex` (64 hex chars, `0x` prefix and case
+    /// ignored). The release signer calls this with the
+    /// reproducibility-gate hash before signing, so a manifest written by
+    /// a compromised build step cannot attest to a different binary.
+    pub fn require_artifact_sha256(
+        &self,
+        path: &str,
+        expected_hex: &str,
+    ) -> Result<(), ReleaseError> {
+        let field = format!("expected sha256 for {path}");
+        let trimmed = expected_hex.strip_prefix("0x").unwrap_or(expected_hex);
+        let expected = hex::decode(trimmed).map_err(|e| ReleaseError::HexDecode {
+            field: field.clone(),
+            reason: e.to_string(),
+        })?;
+        if expected.len() != 32 {
+            return Err(ReleaseError::HexDecode {
+                field,
+                reason: format!("expected 32 bytes, got {}", expected.len()),
+            });
+        }
+        let mut entries = self.artifacts.iter().filter(|a| a.path == path);
+        let entry = entries
+            .next()
+            .ok_or_else(|| ReleaseError::ArtifactMissing {
+                path: path.to_string(),
+            })?;
+        if entries.next().is_some() {
+            return Err(ReleaseError::DuplicateArtifact {
+                path: path.to_string(),
+            });
+        }
+        let recorded = entry.sha256_bytes()?;
+        if recorded[..] != expected[..] {
+            return Err(ReleaseError::ArtifactHashMismatch {
+                path: path.to_string(),
+                manifest_hex: hex::encode(recorded),
+                observed_hex: hex::encode(&expected),
+            });
+        }
+        Ok(())
+    }
+
     /// Find the `kind = "model"` entry, if any. The harness uses
     /// this to drive the SI-7 hash check before loading the GGUF.
     pub fn model_entry(&self) -> Option<&ArtifactEntry> {
@@ -252,7 +296,10 @@ mod tests {
         let err = m
             .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
             .unwrap_err();
-        assert!(matches!(err, ReleaseError::ArtifactMissing { .. }), "{err:?}");
+        assert!(
+            matches!(err, ReleaseError::ArtifactMissing { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -268,7 +315,10 @@ mod tests {
         let err = m
             .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
             .unwrap_err();
-        assert!(matches!(err, ReleaseError::DuplicateArtifact { .. }), "{err:?}");
+        assert!(
+            matches!(err, ReleaseError::DuplicateArtifact { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -277,7 +327,10 @@ mod tests {
             let err = sample()
                 .require_artifact_sha256("bin/citrate-agent", bad)
                 .unwrap_err();
-            assert!(matches!(err, ReleaseError::HexDecode { .. }), "{bad:?}: {err:?}");
+            assert!(
+                matches!(err, ReleaseError::HexDecode { .. }),
+                "{bad:?}: {err:?}"
+            );
         }
     }
 
