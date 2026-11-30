@@ -934,6 +934,15 @@ mod signing_key_scope {
             .filter(|(_, l)| references_secret_outside(l, OTHER_WORKFLOW_SECRETS))
             .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
             .collect();
+        // Snippets without a jobs block are line-checked only; every real
+        // workflow must parse (see `layout_problem`).
+        if let Ok((_, jobs)) = parse_jobs(&lines) {
+            out.extend(
+                run_text_secret_problems(&lines, &jobs)
+                    .into_iter()
+                    .map(|p| format!("{name}: {p}")),
+            );
+        }
         // The signing environment belongs to release.yml alone. Names are
         // case-insensitive to GitHub; an expression could evaluate to it.
         for (i, l) in lines.iter().enumerate() {
@@ -974,6 +983,51 @@ mod signing_key_scope {
             }
         }
         out
+    }
+
+    /// Every `${{ ... }}` expression in `text`, lower-cased with its
+    /// whitespace removed (`${{` up to the next `}}`, or to the end).
+    fn expressions(text: &str) -> Vec<String> {
+        text.match_indices("${{")
+            .map(|(at, _)| {
+                let rest = &text[at + 3..];
+                let body = rest.find("}}").map_or(rest, |e| &rest[..e]);
+                body.to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Steps whose run text holds an expression that reaches `secrets`.
+    /// The runner pastes an expression's value into the script before
+    /// the shell starts (comment lines included), so a secret may reach
+    /// a step only through its env mapping.
+    fn run_text_secret_problems(lines: &[&str], jobs: &[Job]) -> Vec<String> {
+        let mut out = Vec::new();
+        for job in jobs {
+            for step in &job.steps {
+                let Some(script) = run_script(lines, step) else {
+                    continue;
+                };
+                if expressions(&script).iter().any(|e| e.contains("secrets")) {
+                    out.push(format!(
+                        "job {}: line {}: a secrets expression in run text \
+                         (secrets reach a step only through its env mapping)",
+                        job.name,
+                        step.start + 1
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Why the step layout of a workflow cannot be parsed, if it cannot.
+    pub(super) fn layout_problem(text: &str) -> Option<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        parse_jobs(&lines).err()
     }
 
     fn env_name_problem(name: &str) -> Option<String> {
@@ -1330,6 +1384,13 @@ mod signing_key_scope {
             }
         }
         let script = run_script(lines, step)?;
+        if script.contains("${{") {
+            return Some(format!(
+                "line {}: an expression in run text (the runner pastes its value \
+                 into the script; use the step's env mapping)",
+                step.start + 1
+            ));
+        }
         match commands(&script) {
             Err(e) => Some(format!("line {}: {e}", step.start + 1)),
             Ok(cmds) => cmds
@@ -1392,7 +1453,7 @@ mod signing_key_scope {
             Ok(parsed) => parsed,
             Err(e) => return vec![format!("cannot parse the workflow layout: {e}")],
         };
-        let mut out = Vec::new();
+        let mut out = run_text_secret_problems(&lines, &jobs);
         // Top-level keys after the jobs block apply to every job but sit
         // outside every job's lines: refuse them.
         if let Some(after) =
@@ -1626,6 +1687,11 @@ fn no_other_workflow_references_signing_material() {
             continue;
         }
         let text = fs::read_to_string(&path).expect("read workflow");
+        // The run-text check needs the step layout: an unparseable
+        // workflow fails here rather than passing unchecked.
+        if let Some(e) = signing_key_scope::layout_problem(&text) {
+            hits.push(format!("{name}: cannot parse the workflow layout: {e}"));
+        }
         hits.extend(signing_key_scope::other_workflow_secret_problems(
             name, &text,
         ));
@@ -2053,6 +2119,77 @@ fn signing_job_allowlist_closes_third_round_gaps() {
     ] {
         assert!(!other(l).is_empty(), "must catch: {l}");
     }
+}
+
+/// Fifth review round (reviewer-H @a4cf70ad): a `${{ ... }}` expression in
+/// run text is pasted into the script by the runner before the shell
+/// starts, so the key value would sit in the script outside the
+/// `[ -z "$NAME" ]` rule. Secrets reach a step only through its env
+/// mapping, and a signing job's run text holds no expression at all.
+#[test]
+fn signing_job_allowlist_refuses_expressions_in_run_text() {
+    let head = "name: x\non: push\n";
+    let job = |run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    for run in [
+        "echo \"k=${{ secrets.RELEASE_SIGNING_KEY_HEX }}\" >> \"$GITHUB_OUTPUT\"",
+        "echo ${{ secrets.RELEASE_SIGNING_KEY_HEX }}",
+        "echo k=${{ env.RELEASE_SIGNING_KEY_HEX }} >> \"$GITHUB_OUTPUT\"",
+        "echo \"${{ secrets.OTHER_KEY }}\"",
+        "echo \"${{secrets.release_signing_key_hex}}\"",
+        "echo \"${{ github.event.inputs.tag }}\"",
+    ] {
+        assert!(!v(&job(run)).is_empty(), "must catch: {run}");
+    }
+    // Inline run text is run text too.
+    let inline = format!(
+        "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n        run: echo ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n"
+    );
+    assert!(!v(&inline).is_empty(), "must catch an inline run");
+    // The allowed shape (expressions only in env) stays green.
+    let ok = "set -euo pipefail\n          got=$(sha256sum signer-bin/sign-manifest)\n          got=${got%% *}";
+    assert!(v(&job(ok)).is_empty(), "{:?}", v(&job(ok)));
+
+    // Any job: a secret in run text, even a non-signing one, is refused;
+    // the same secret through the step's env mapping is fine, and a
+    // non-secret expression in a build job's run text is fine.
+    let build = |env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: build\n{env}        run: |\n          {run}\n"
+        )
+    };
+    let deploy_env = "        env:\n          CHAIN_DEPLOY_KEY: ${{ secrets.CHAIN_DEPLOY_KEY }}\n";
+    assert!(v(&build(deploy_env, "echo \"$CHAIN_DEPLOY_KEY\" > key")).is_empty());
+    assert!(v(&build("", "echo \"m-${{ matrix.machine }}\"")).is_empty());
+    for run in [
+        "echo \"${{ secrets.CHAIN_DEPLOY_KEY }}\" > key",
+        "echo \"${{ secrets.RELEASE_SIGNING_KEY_HEX }}\"",
+        "echo \"${{ secrets['CHAIN_DEPLOY_KEY'] }}\"",
+    ] {
+        assert!(!v(&build("", run)).is_empty(), "must catch: {run}");
+    }
+
+    // Other workflows: secrets only through an env mapping as well.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    let wf = |env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  grade:\n    runs-on: ubuntu-latest\n    steps:\n      - name: grade\n{env}        run: |\n          {run}\n"
+        )
+    };
+    let key_env = "        env:\n          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    assert!(other(&wf(key_env, "python3 grade.py")).is_empty());
+    assert!(
+        !other(&wf(
+            "",
+            "curl -H \"x-api-key: ${{ secrets.ANTHROPIC_API_KEY }}\" x.invalid"
+        ))
+        .is_empty(),
+        "must catch a secret in another workflow's run text"
+    );
 }
 
 /// Every action the release workflow uses is pinned by a full commit
