@@ -39,8 +39,9 @@ pub struct InstallArgs {
     pub bundle_dir: PathBuf,
 
     /// Hex-encoded Ed25519 public key the operator trusts as the
-    /// release signer's root. Ships in
-    /// `CitrateNetwork/.github/SECURITY.md` per ADR-011.
+    /// release signer's root, or a comma-separated list of them
+    /// during a key rotation (active key first). Published in
+    /// `docs/audit/RELEASE_PUBKEY.txt` per ADR-011.
     #[arg(long, env = "NIST_AGENT_RELEASE_PUBKEY_HEX")]
     pub release_pubkey_hex: String,
 
@@ -69,7 +70,7 @@ pub fn run(args: InstallArgs) -> Result<i32> {
         return Ok(0);
     }
 
-    let verifier = match ReleaseVerifier::from_hex(&args.release_pubkey_hex) {
+    let verifier = match ReleaseVerifier::from_hex_list(&args.release_pubkey_hex) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("invalid --release-pubkey-hex: {e}");
@@ -351,5 +352,66 @@ mod tests {
 
         let code = run(args_for(bundle)).expect("absolute-path refusal must not be an IO error");
         assert_eq!(code, 2, "absolute artifact path must be refused");
+    }
+
+    // ---- Key rotation: the operator may trust a comma-separated
+    // key list (active first). ----
+
+    fn rotated_key() -> SigningKey {
+        SigningKey::from_bytes(&[12u8; 32])
+    }
+
+    fn signed_bundle_by(key: SigningKey) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let content = b"daemon bytes";
+        std::fs::create_dir(tmp.path().join("bin")).unwrap();
+        std::fs::write(tmp.path().join("bin/citrate-agent"), content).unwrap();
+        let manifest = manifest_with_artifact("bin/citrate-agent", content);
+        let signed = ReleaseSigner::new(key).sign(manifest).unwrap();
+        write_bundle(tmp.path(), &signed);
+        tmp
+    }
+
+    fn args_trusting(bundle_dir: std::path::PathBuf, keys: &[SigningKey]) -> InstallArgs {
+        InstallArgs {
+            bundle_dir,
+            release_pubkey_hex: keys
+                .iter()
+                .map(|k| hex::encode(k.verifying_key().to_bytes()))
+                .collect::<Vec<_>>()
+                .join(","),
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn rotation_key_list_accepts_bundles_from_either_key() {
+        for signer in [rotated_key(), release_key()] {
+            let tmp = signed_bundle_by(signer);
+            let code = run(args_trusting(
+                tmp.path().to_path_buf(),
+                &[rotated_key(), release_key()],
+            ))
+            .expect("install run");
+            assert_eq!(code, 0, "a bundle signed by a trusted key installs");
+        }
+    }
+
+    #[test]
+    fn rotation_key_list_refuses_a_bundle_from_a_dropped_key() {
+        // After retirement the operator trusts only the new key:
+        // an old-key bundle is refused.
+        let tmp = signed_bundle_by(release_key());
+        let code =
+            run(args_trusting(tmp.path().to_path_buf(), &[rotated_key()])).expect("install run");
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn malformed_key_list_is_a_usage_error() {
+        let tmp = signed_bundle_by(release_key());
+        let mut args = args_trusting(tmp.path().to_path_buf(), &[release_key()]);
+        args.release_pubkey_hex.push(',');
+        assert_eq!(run(args).expect("install run"), 2);
     }
 }
