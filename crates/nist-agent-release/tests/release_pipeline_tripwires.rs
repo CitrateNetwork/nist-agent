@@ -938,7 +938,7 @@ mod signing_key_scope {
         // workflow must parse (see `layout_problem`).
         if let Ok((_, jobs)) = parse_jobs(&lines) {
             out.extend(
-                run_text_secret_problems(&lines, &jobs)
+                run_text_expression_problems(&lines, &jobs)
                     .into_iter()
                     .map(|p| format!("{name}: {p}")),
             );
@@ -1004,7 +1004,7 @@ mod signing_key_scope {
     /// The runner pastes an expression's value into the script before
     /// the shell starts (comment lines included), so a secret may reach
     /// a step only through its env mapping.
-    fn run_text_secret_problems(lines: &[&str], jobs: &[Job]) -> Vec<String> {
+    fn run_text_expression_problems(lines: &[&str], jobs: &[Job]) -> Vec<String> {
         let mut out = Vec::new();
         for job in jobs {
             for step in &job.steps {
@@ -1453,7 +1453,7 @@ mod signing_key_scope {
             Ok(parsed) => parsed,
             Err(e) => return vec![format!("cannot parse the workflow layout: {e}")],
         };
-        let mut out = run_text_secret_problems(&lines, &jobs);
+        let mut out = run_text_expression_problems(&lines, &jobs);
         // Top-level keys after the jobs block apply to every job but sit
         // outside every job's lines: refuse them.
         if let Some(after) =
