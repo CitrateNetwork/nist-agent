@@ -632,7 +632,11 @@ fn audit_ignores(text: &str) -> Vec<(String, Option<i64>)> {
 }
 
 /// Advisories whose ignore must always be time-boxed while present.
-const MUST_BE_TIME_BOXED: &[&str] = &["RUSTSEC-2026-0387", "RUSTSEC-2025-0055"];
+const MUST_BE_TIME_BOXED: &[&str] = &[
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2025-0055",
+    "RUSTSEC-2026-0620",
+];
 
 /// Problems with the two advisory gates' ignore policies as of `today`
 /// (days since epoch).
