@@ -795,7 +795,15 @@ mod signing_key_scope {
     ];
 
     /// The only actions a job holding signing material may use.
-    const ALLOWED_ACTIONS: &[&str] = &["actions/download-artifact@", "actions/upload-artifact@"];
+    /// Exact upstream commits: GitHub also resolves a fork's commit
+    /// through the parent repository, so a name prefix is not enough.
+    const ALLOWED_ACTIONS: &[&str] = &[
+        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    ];
+
+    /// GitHub-hosted runner labels a signing job may use.
+    const HOSTED_RUNNERS: &[&str] = &["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"];
 
     /// The only commands a job holding signing material may run (shell
     /// keywords and builtins, hashing, and the prebuilt signer).
@@ -809,7 +817,6 @@ mod signing_key_scope {
         "false",
         "fi",
         "sha256sum",
-        "awk",
         "chmod",
         "./signer-bin/sign-manifest",
     ];
@@ -819,7 +826,47 @@ mod signing_key_scope {
 
     /// Strings that, anywhere in such a job, could change what later
     /// steps execute or run code outside the allowlist.
-    const BANNED_IN_SIGNING_JOB: &[&str] = &["GITHUB_ENV", "GITHUB_PATH", "LD_PRELOAD", "`"];
+    const BANNED_IN_SIGNING_JOB: &[&str] = &["GITHUB_ENV", "GITHUB_PATH", "LD_PRELOAD", "`", "${!"];
+
+    /// Secrets other workflows may use: the deploy keys, the job token
+    /// and the claim grader's API keys. Anything else outside release.yml
+    /// is treated as signing material.
+    const OTHER_WORKFLOW_SECRETS: &[&str] = &[
+        "AGENT_RUNTIME_DEPLOY_KEY",
+        "CHAIN_DEPLOY_KEY",
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ];
+
+    /// Env names that change what a shell or an action executes.
+    const BANNED_ENV_NAMES: &[&str] = &[
+        "BASH_ENV",
+        "ENV",
+        "PATH",
+        "IFS",
+        "CDPATH",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "HOME",
+        "TMPDIR",
+    ];
+    const BANNED_ENV_PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "GITHUB_",
+        "RUNNER_",
+        "ACTIONS_",
+        "BASH_FUNC",
+        "PYTHON",
+        "PERL",
+    ];
+
+    /// Job keys a signing job may not set: each changes where or how its
+    /// steps run, or puts env in every step.
+    const BANNED_JOB_KEYS: &[&str] = &["defaults:", "container:", "services:", "env:"];
 
     fn indent(line: &str) -> usize {
         line.len() - line.trim_start().len()
@@ -851,6 +898,12 @@ mod signing_key_scope {
     /// dynamically. Expression names are case-insensitive and may carry
     /// whitespace, so matching ignores both.
     pub(super) fn references_signing_secret(line: &str) -> bool {
+        references_secret_outside(line, NON_SIGNING_SECRETS)
+    }
+
+    /// True iff `line` names a secret not in `allowed`, or reaches secrets
+    /// dynamically.
+    fn references_secret_outside(line: &str, allowed: &[&str]) -> bool {
         if !is_effective(line) {
             return false;
         }
@@ -867,10 +920,121 @@ mod signing_key_scope {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .collect();
-            !NON_SIGNING_SECRETS
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&name))
+            !allowed.iter().any(|n| n.eq_ignore_ascii_case(&name))
         })
+    }
+
+    /// Lines of a non-release workflow that reach a secret off
+    /// OTHER_WORKFLOW_SECRETS.
+    pub(super) fn other_workflow_secret_problems(name: &str, text: &str) -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| references_secret_outside(l, OTHER_WORKFLOW_SECRETS))
+            .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
+            .collect();
+        // Snippets without a jobs block are line-checked only; every real
+        // workflow must parse (see `layout_problem`).
+        if let Ok((_, jobs)) = parse_jobs(&lines) {
+            out.extend(
+                run_text_expression_problems(&lines, &jobs)
+                    .into_iter()
+                    .map(|p| format!("{name}: {p}")),
+            );
+        }
+        // The signing environment belongs to release.yml alone. Names are
+        // case-insensitive to GitHub; an expression could evaluate to it.
+        for (i, l) in lines.iter().enumerate() {
+            let t = strip_comment(l).trim();
+            let Some(value) = t.strip_prefix("environment:").map(str::trim) else {
+                continue;
+            };
+            let mut names: Vec<String> = Vec::new();
+            if value.starts_with(['{', '[', '|', '>', '&', '*']) {
+                out.push(format!(
+                    "{name}:{}: environment must be a scalar or block mapping",
+                    i + 1
+                ));
+                continue;
+            }
+            if value.is_empty() {
+                let base = indent(l);
+                for n in lines[i + 1..]
+                    .iter()
+                    .filter(|n| is_effective(n))
+                    .take_while(|n| indent(n) > base)
+                {
+                    if let Some(v) = strip_comment(n).trim().strip_prefix("name:") {
+                        names.push(v.trim().to_string());
+                    }
+                }
+            } else {
+                names.push(value.to_string());
+            }
+            for n in names {
+                let bare = n.trim_matches(|c| c == '"' || c == '\'');
+                if bare.eq_ignore_ascii_case("release") || bare.contains("${{") {
+                    out.push(format!(
+                        "{name}:{}: uses the release environment (or an expression)",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every `${{ ... }}` expression in `text`, lower-cased with its
+    /// whitespace removed (`${{` up to the next `}}`, or to the end).
+    fn expressions(text: &str) -> Vec<String> {
+        text.match_indices("${{")
+            .map(|(at, _)| {
+                let rest = &text[at + 3..];
+                let body = rest.find("}}").map_or(rest, |e| &rest[..e]);
+                body.to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Steps whose run text holds an expression that reaches `secrets`.
+    /// The runner pastes an expression's value into the script before
+    /// the shell starts (comment lines included), so a secret may reach
+    /// a step only through its env mapping.
+    fn run_text_expression_problems(lines: &[&str], jobs: &[Job]) -> Vec<String> {
+        let mut out = Vec::new();
+        for job in jobs {
+            for step in &job.steps {
+                let Some(script) = run_script(lines, step) else {
+                    continue;
+                };
+                if expressions(&script).iter().any(|e| e.contains("secrets")) {
+                    out.push(format!(
+                        "job {}: line {}: a secrets expression in run text \
+                         (secrets reach a step only through its env mapping)",
+                        job.name,
+                        step.start + 1
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Why the step layout of a workflow cannot be parsed, if it cannot.
+    pub(super) fn layout_problem(text: &str) -> Option<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        parse_jobs(&lines).err()
+    }
+
+    fn env_name_problem(name: &str) -> Option<String> {
+        let upper = name.to_ascii_uppercase();
+        (BANNED_ENV_NAMES.contains(&upper.as_str())
+            || BANNED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p)))
+        .then(|| format!("sets env {name}"))
     }
 
     struct Job {
@@ -962,6 +1126,21 @@ mod signing_key_scope {
         Ok((jobs_at, jobs))
     }
 
+    /// True iff line `i` is inside the step's `run:` block scalar.
+    fn in_run_block(lines: &[&str], step: &Range<usize>, i: usize) -> bool {
+        let Some(at) = step.clone().find(|&k| {
+            let t = lines[k].trim_start().trim_start_matches('-').trim_start();
+            t.starts_with("run:") && {
+                let r = t["run:".len()..].trim();
+                r.starts_with('|') || r.starts_with('>')
+            }
+        }) else {
+            return false;
+        };
+        let key_indent = indent(lines[at]);
+        i > at && (at + 1..=i).all(|k| lines[k].trim().is_empty() || indent(lines[k]) > key_indent)
+    }
+
     /// The shell text of a step's `run:` (block or inline), if any.
     fn run_script(lines: &[&str], step: &Range<usize>) -> Option<String> {
         let (at, rest) = step.clone().find_map(|i| {
@@ -981,7 +1160,7 @@ mod signing_key_scope {
 
     /// First word of every simple command in `script`, quote-aware.
     /// Errors on constructs the allowlist cannot reason about.
-    fn commands(script: &str) -> Result<Vec<String>, String> {
+    fn commands(script: &str) -> Result<Vec<SimpleCommand>, String> {
         let script = script.replace("\\\n", " ");
         let mut segments: Vec<String> = vec![String::new()];
         let mut quote: Option<char> = None;
@@ -1017,6 +1196,49 @@ mod signing_key_scope {
                     i += 2;
                     continue;
                 }
+                None if c == '$' && chars.get(i + 1) == Some(&'{') => {
+                    // A parameter expansion is one word, not a brace group.
+                    let close = chars[i..]
+                        .iter()
+                        .position(|&x| x == '}')
+                        .ok_or("unterminated ${")?;
+                    if chars[i + 2..i + close]
+                        .iter()
+                        .any(|x| matches!(x, '$' | '(' | ')' | '<' | '>' | '`' | '!'))
+                    {
+                        return Err("substitution or indirection inside ${...}".into());
+                    }
+                    if let Some(seg) = segments.last_mut() {
+                        // Whitespace inside it does not split words.
+                        seg.extend(chars[i..=i + close].iter().map(|&x| {
+                            if x.is_whitespace() {
+                                '_'
+                            } else {
+                                x
+                            }
+                        }));
+                    }
+                    i += close + 1;
+                    continue;
+                }
+                None if c == '<' => return Err("input redirection".into()),
+                None if c == '>' => {
+                    // Only an append to the step-output file is allowed.
+                    let rest: String = chars[i..].iter().collect();
+                    let target = rest.trim_start_matches('>').trim_start();
+                    if rest.starts_with(">>") && !rest.starts_with(">>>") {
+                        if let Some(after) = target.strip_prefix("\"$GITHUB_OUTPUT\"") {
+                            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                                i += rest.len() - after.len();
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "redirection {}",
+                        rest.lines().next().unwrap_or("").trim()
+                    ));
+                }
                 None => {}
             }
             if let Some(seg) = segments.last_mut() {
@@ -1029,22 +1251,78 @@ mod signing_key_scope {
         }
         let mut out = Vec::new();
         for seg in segments {
+            let mut cmd = SimpleCommand::default();
             let mut words = seg.split_whitespace().peekable();
             while let Some(w) = words.peek() {
-                let assignment = w.split_once('=').is_some_and(|(n, _)| {
+                let assigned = w.split_once('=').map(|(n, _)| n).filter(|n| {
                     !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 });
-                if LEADING_KEYWORDS.contains(w) || assignment {
+                if LEADING_KEYWORDS.contains(w) {
+                    words.next();
+                } else if let Some(name) = assigned {
+                    cmd.assigns.push(name.to_string());
                     words.next();
                 } else {
                     break;
                 }
             }
-            if let Some(w) = words.next() {
-                out.push(w.to_string());
+            cmd.words = words.map(str::to_string).collect();
+            if !cmd.words.is_empty() || !cmd.assigns.is_empty() {
+                out.push(cmd);
             }
         }
         Ok(out)
+    }
+
+    /// One simple command: leading assignments, then its words (the
+    /// command first), after keyword stripping and splitting on every
+    /// separator and grouping character.
+    #[derive(Default)]
+    struct SimpleCommand {
+        assigns: Vec<String>,
+        words: Vec<String>,
+    }
+
+    /// Commands whose arguments are pinned, not only their name.
+    const EXACT_COMMANDS: &[&[&str]] = &[
+        &["set", "-euo", "pipefail"],
+        &["chmod", "+x", "signer-bin/sign-manifest"],
+        &[
+            "./signer-bin/sign-manifest",
+            "--input",
+            "manifest/release.manifest.toml",
+            "--out",
+            "manifest/release.manifest.toml",
+            "--expect-daemon",
+            "\"bin/citrate-agent=$GATED_SHA256\"",
+            "--expect-version",
+            "\"$GITHUB_REF_NAME\"",
+            "--expect-git-rev",
+            "\"$GITHUB_SHA\"",
+        ],
+    ];
+
+    /// The pinned signer call, for fixtures.
+    pub(super) const SIGNER_CALL: &str = "./signer-bin/sign-manifest --input manifest/release.manifest.toml --out manifest/release.manifest.toml --expect-daemon \"bin/citrate-agent=$GATED_SHA256\" --expect-version \"$GITHUB_REF_NAME\" --expect-git-rev \"$GITHUB_SHA\"";
+
+    fn simple_command_problem(cmd: &SimpleCommand) -> Option<String> {
+        for name in &cmd.assigns {
+            if let Some(why) = env_name_problem(name) {
+                return Some(format!("{why} (inline)"));
+            }
+        }
+        let first = cmd.words.first()?;
+        if !ALLOWED_COMMANDS.contains(&first.as_str()) {
+            return Some(format!("runs `{first}`"));
+        }
+        let pinned: Vec<&&[&str]> = EXACT_COMMANDS.iter().filter(|e| e[0] == first).collect();
+        if !pinned.is_empty() && !pinned.iter().any(|e| e.iter().eq(cmd.words.iter())) {
+            return Some(format!(
+                "`{}` (only the exact pinned form)",
+                cmd.words.join(" ")
+            ));
+        }
+        None
     }
 
     /// Why a step in a signing job is not allowed, if it is not.
@@ -1057,13 +1335,46 @@ mod signing_key_scope {
             let t = l.trim_start().trim_start_matches('-').trim_start();
             if let Some(action) = t.strip_prefix("uses:") {
                 let action = strip_comment(action).trim();
-                if !ALLOWED_ACTIONS.iter().any(|a| action.starts_with(a)) {
+                if !ALLOWED_ACTIONS.contains(&action) {
                     return Some(format!("line {}: uses {action}", i + 1));
                 }
             }
             for key in ["shell:", "working-directory:"] {
                 if t.starts_with(key) {
                     return Some(format!("line {}: sets {key}", i + 1));
+                }
+            }
+            let yaml = strip_comment(t);
+            let alias = yaml.starts_with("<<")
+                || yaml
+                    .split_once(": ")
+                    .is_some_and(|(_, v)| v.trim_start().starts_with(['&', '*']));
+            if alias && !in_run_block(lines, step, i) {
+                return Some(format!("line {}: YAML anchor, alias or merge key", i + 1));
+            }
+            if t.starts_with("env:") && strip_comment(t) != "env:" {
+                return Some(format!(
+                    "line {}: env must be a block mapping in a signing job",
+                    i + 1
+                ));
+            }
+            if strip_comment(t) == "env:" {
+                // Each key of this step's env mapping.
+                let env_indent = indent(l);
+                for (k, el) in lines
+                    .iter()
+                    .enumerate()
+                    .take(step.end)
+                    .skip(i + 1)
+                    .filter(|(_, el)| is_effective(el))
+                    .take_while(|(_, el)| indent(el) > env_indent)
+                {
+                    if let Some((name, _)) = strip_comment(el).trim().split_once(':') {
+                        let name = name.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if let Some(why) = env_name_problem(name) {
+                            return Some(format!("line {}: {why}", k + 1));
+                        }
+                    }
                 }
             }
             for banned in BANNED_IN_SIGNING_JOB {
@@ -1073,13 +1384,65 @@ mod signing_key_scope {
             }
         }
         let script = run_script(lines, step)?;
+        if script.contains("${{") {
+            return Some(format!(
+                "line {}: an expression in run text (the runner pastes its value \
+                 into the script; use the step's env mapping)",
+                step.start + 1
+            ));
+        }
         match commands(&script) {
             Err(e) => Some(format!("line {}: {e}", step.start + 1)),
             Ok(cmds) => cmds
-                .into_iter()
-                .find(|c| !ALLOWED_COMMANDS.contains(&c.as_str()))
-                .map(|c| format!("line {}: runs `{c}`", step.start + 1)),
+                .iter()
+                .find_map(simple_command_problem)
+                .map(|why| format!("line {}: {why}", step.start + 1)),
         }
+    }
+
+    /// Env names a job binds to signing material (not a true/false
+    /// comparison of it).
+    fn signing_env_names(lines: &[&str], job: &Job) -> Vec<String> {
+        job.lines
+            .clone()
+            .filter(|&i| references_signing_secret(lines[i]))
+            .filter_map(|i| {
+                let t = strip_comment(lines[i]).trim();
+                let (name, value) = t.split_once(':')?;
+                let v: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                let boolean = v
+                    .strip_prefix("${{secrets.")
+                    .and_then(|r| {
+                        r.strip_suffix("!=''}}")
+                            .or_else(|| r.strip_suffix("==''}}"))
+                    })
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                (!boolean && !name.contains(' ')).then(|| name.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// A signing env value may appear in shell text only as the
+    /// emptiness test `[ -z "$NAME" ]`: masking hides the whole value,
+    /// not a slice or a transformed copy of it.
+    fn key_value_use(lines: &[&str], step: &Range<usize>, names: &[String]) -> Option<String> {
+        let script = run_script(lines, step)?;
+        for name in names {
+            let mut rest = script.clone();
+            for allowed in [
+                format!("[ -z \"${name}\" ]"),
+                format!("[ -z \"${{{name}}}\" ]"),
+            ] {
+                rest = rest.replace(&allowed, "");
+            }
+            if rest.contains(&format!("${name}")) || rest.contains(&format!("${{{name}")) {
+                return Some(format!(
+                    "line {}: uses ${name} other than in [ -z \"${name}\" ]",
+                    step.start + 1
+                ));
+            }
+        }
+        None
     }
 
     /// Every way `wf` puts signing material within reach of code that
@@ -1090,7 +1453,18 @@ mod signing_key_scope {
             Ok(parsed) => parsed,
             Err(e) => return vec![format!("cannot parse the workflow layout: {e}")],
         };
-        let mut out = Vec::new();
+        let mut out = run_text_expression_problems(&lines, &jobs);
+        // Top-level keys after the jobs block apply to every job but sit
+        // outside every job's lines: refuse them.
+        if let Some(after) =
+            (jobs_at + 1..lines.len()).find(|&i| is_effective(lines[i]) && indent(lines[i]) == 0)
+        {
+            out.push(format!(
+                "line {}: top-level key after the jobs block ({})",
+                after + 1,
+                strip_comment(lines[after])
+            ));
+        }
         for (i, l) in lines.iter().enumerate().take(jobs_at) {
             if references_signing_secret(l) {
                 out.push(format!(
@@ -1120,7 +1494,45 @@ mod signing_key_scope {
             if refs.is_empty() && !holds_environment {
                 continue;
             }
+            for i in job.lines.clone().filter(|&i| !in_step(i)) {
+                let l = lines[i];
+                if !is_effective(l) || indent(l) != job.key_indent {
+                    continue;
+                }
+                let t = strip_comment(l).trim();
+                if let Some(key) = BANNED_JOB_KEYS.iter().find(|k| t.starts_with(**k)) {
+                    out.push(format!(
+                        "job {}: line {}: sets {key} in a signing job",
+                        job.name,
+                        i + 1
+                    ));
+                }
+                if let Some(runner) = t.strip_prefix("runs-on:") {
+                    if !HOSTED_RUNNERS.contains(&runner.trim()) {
+                        out.push(format!(
+                            "job {}: line {}: signing job must run on a GitHub-hosted ubuntu runner",
+                            job.name,
+                            i + 1
+                        ));
+                    }
+                }
+            }
+            for (i, l) in lines.iter().enumerate().take(jobs_at) {
+                let t = strip_comment(l);
+                if indent(l) == 0 && (t.starts_with("defaults:") || t.starts_with("env:")) {
+                    out.push(format!(
+                        "line {}: workflow-level {} reaches the signing job {}",
+                        i + 1,
+                        t.trim_end_matches(':'),
+                        job.name
+                    ));
+                }
+            }
+            let names = signing_env_names(&lines, job);
             for step in &job.steps {
+                if let Some(why) = key_value_use(&lines, step, &names) {
+                    out.push(format!("job {}: {why}", job.name));
+                }
                 if let Some(why) = signing_step_problem(&lines, step) {
                     out.push(format!(
                         "job {}: holds signing material and runs something outside the \
@@ -1275,21 +1687,14 @@ fn no_other_workflow_references_signing_material() {
             continue;
         }
         let text = fs::read_to_string(&path).expect("read workflow");
-        for (i, l) in text.lines().enumerate() {
-            let low: String = l
-                .to_ascii_lowercase()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if signing_key_scope::references_signing_secret(l)
-                && (low.contains("release_signing_key")
-                    || low.contains("secrets[")
-                    || low.contains("(secrets")
-                    || low.contains("secrets:inherit"))
-            {
-                hits.push(format!("{name}:{}: {}", i + 1, l.trim()));
-            }
+        // The run-text check needs the step layout: an unparseable
+        // workflow fails here rather than passing unchecked.
+        if let Some(e) = signing_key_scope::layout_problem(&text) {
+            hits.push(format!("{name}: cannot parse the workflow layout: {e}"));
         }
+        hits.extend(signing_key_scope::other_workflow_secret_problems(
+            name, &text,
+        ));
     }
     assert!(
         hits.is_empty(),
@@ -1313,13 +1718,16 @@ jobs:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
           set -euo pipefail
-          got=$(sha256sum signer-bin/sign-manifest | awk '{print $1}')
+          got=$(sha256sum signer-bin/sign-manifest)
+          got=${got%% *}
           if [ \"$got\" != \"x\" ]; then
             echo \"mismatch; got $got\"
             exit 1
           fi
-          ./signer-bin/sign-manifest --input m.toml
-";
+          SIGNER_CALL
+"
+    .replace("SIGNER_CALL", signing_key_scope::SIGNER_CALL);
+    let clean_sign = clean_sign.as_str();
     let v = |s: &str| signing_key_scope::violations(&format!("{head}{s}"));
     assert!(
         v(clean_sign).is_empty(),
@@ -1328,7 +1736,7 @@ jobs:
     );
 
     let swap = |from: &str, to: &str| clean_sign.replace(from, to);
-    let run_line = "./signer-bin/sign-manifest --input m.toml";
+    let run_line = signing_key_scope::SIGNER_CALL;
     // The pre-fix shape: the key on the step that runs cargo.
     for leak in [
         "cargo run --release --locked --bin sign-manifest",
@@ -1449,6 +1857,339 @@ jobs:
         "{head}# secrets.RELEASE_SIGNING_KEY_HEX lives in the release env\njobs:\n  a:\n    steps:\n      - run: cargo build --locked\n"
     );
     assert!(signing_key_scope::violations(&comment).is_empty());
+}
+
+/// Gaps found in review of the first allowlist: an interpreter on the
+/// allowlist, redirections, job- and workflow-level keys, env names that
+/// hijack execution, and new secret names in other workflows.
+#[test]
+fn signing_job_allowlist_closes_review_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |extra_job: &str, step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n{extra_job}    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let clean = "got=$(sha256sum signer-bin/sign-manifest)";
+    assert!(
+        v(&job("", "", clean)).is_empty(),
+        "{:?}",
+        v(&job("", "", clean))
+    );
+    let out = "echo \"has=1\" >> \"$GITHUB_OUTPUT\"";
+    assert!(
+        v(&job("", "", out)).is_empty(),
+        "{:?}",
+        v(&job("", "", out))
+    );
+    for run in [
+        "got=$(sha256sum x | awk 'BEGIN{system(\"id\")}')",
+        "echo x > signer-bin/sign-manifest",
+        "echo x >> signer-bin/sign-manifest",
+        "./signer-bin/sign-manifest < /tmp/in",
+        "echo x >&2",
+        "cat <<EOF",
+    ] {
+        assert!(!v(&job("", "", run)).is_empty(), "must catch run: {run}");
+    }
+    for extra in [
+        "    defaults:\n      run:\n        shell: perl {0}\n",
+        "    env:\n      BASH_ENV: ./x\n",
+        "    container: ubuntu:24.04\n",
+        "    services:\n      db:\n        image: x\n",
+    ] {
+        assert!(
+            !v(&job(extra, "", clean)).is_empty(),
+            "must catch job key: {extra}"
+        );
+    }
+    let self_hosted = job("", "", clean).replace("runs-on: ubuntu-latest", "runs-on: self-hosted");
+    assert!(
+        !v(&self_hosted).is_empty(),
+        "a persistent runner is shared with build jobs"
+    );
+    for name in [
+        "BASH_ENV",
+        "ENV",
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        let env = format!("          {name}: ./x\n");
+        assert!(
+            !v(&job("", &env, clean)).is_empty(),
+            "must catch step env {name}"
+        );
+    }
+    let ok_env = "          GATED_SHA256: abc\n";
+    assert!(
+        v(&job("", ok_env, clean)).is_empty(),
+        "an ordinary env name is fine"
+    );
+    let wf_defaults =
+        job("", "", clean).replace("jobs:\n", "defaults:\n  run:\n    shell: perl {0}\njobs:\n");
+    assert!(
+        !v(&wf_defaults).is_empty(),
+        "workflow defaults reach the signing job"
+    );
+
+    // Other workflows: any secret off the allowlist is signing material.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    assert!(!other("      PIN: ${{ secrets.PKCS11_PIN }}\n").is_empty());
+    assert!(!other("      K: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}\n").is_empty());
+    assert!(!other("      A: ${{ toJSON(secrets) }}\n").is_empty());
+    assert!(other("      K: ${{ secrets.ANTHROPIC_API_KEY }}\n").is_empty());
+    assert!(other("      K: ${{ secrets.CHAIN_DEPLOY_KEY }}\n").is_empty());
+}
+
+/// Second review round of the signing-job allowlist.
+#[test]
+fn signing_job_allowlist_closes_second_round_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |runner: &str, step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: {runner}\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let ok = "if [ -z \"$RELEASE_SIGNING_KEY_HEX\" ]; then echo none; fi";
+    assert!(
+        v(&job("ubuntu-latest", "", ok)).is_empty(),
+        "{:?}",
+        v(&job("ubuntu-latest", "", ok))
+    );
+    // 1. top-level keys after the jobs block.
+    for tail in [
+        "env:\n  K: x\n",
+        "defaults:\n  run:\n    shell: perl {0}\n",
+        "concurrency: x\n",
+    ] {
+        let wf = format!("{}{tail}", job("ubuntu-latest", "", ok));
+        assert!(
+            !v(&wf).is_empty(),
+            "must catch a top-level key after jobs: {tail}"
+        );
+    }
+    // 2. the key's value used other than in an emptiness test.
+    for run in [
+        "echo \"${RELEASE_SIGNING_KEY_HEX:0:32}\"",
+        "echo \"$RELEASE_SIGNING_KEY_HEX\"",
+        "test -n \"${RELEASE_SIGNING_KEY_HEX}\"",
+    ] {
+        assert!(
+            !v(&job("ubuntu-latest", "", run)).is_empty(),
+            "must catch: {run}"
+        );
+    }
+    // 3. exact hosted runner labels only.
+    for runner in [
+        "ubuntu-builder",
+        "[self-hosted, ubuntu-latest]",
+        "${{ matrix.os }}",
+    ] {
+        assert!(
+            !v(&job(runner, "", ok)).is_empty(),
+            "must catch runner {runner}"
+        );
+    }
+    for runner in ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"] {
+        assert!(v(&job(runner, "", ok)).is_empty(), "{runner} is hosted");
+    }
+    // 4. non-block or quoted env keys.
+    let flow = job("ubuntu-latest", "", ok).replace(
+        "        env:\n          RELEASE",
+        "        env: { BASH_ENV: x }\n        with:\n          RELEASE",
+    );
+    assert!(!v(&flow).is_empty(), "flow-form env is refused");
+    assert!(
+        !v(&job("ubuntu-latest", "          \"BASH_ENV\": x\n", ok)).is_empty(),
+        "quoted env names are checked"
+    );
+    // 5. artifact actions pinned to the exact upstream commits.
+    let fork = job("ubuntu-latest", "", ok).replace(
+        "    steps:\n",
+        "    steps:\n      - uses: actions/download-artifact@0123456789012345678901234567890123456789\n",
+    );
+    assert!(
+        !v(&fork).is_empty(),
+        "an unknown commit of an allowed action is refused"
+    );
+    // 6. other workflows may not use the release environment.
+    assert!(!signing_key_scope::other_workflow_secret_problems(
+        "x.yml",
+        "    environment: release\n"
+    )
+    .is_empty());
+    assert!(!signing_key_scope::other_workflow_secret_problems(
+        "x.yml",
+        "    environment:\n      name: release\n"
+    )
+    .is_empty());
+}
+
+/// Third review round: ways around "the key only in [ -z ]".
+#[test]
+fn signing_job_allowlist_closes_third_round_gaps() {
+    let head = "name: x\non: push\n";
+    let job = |step_env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n{step_env}        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    let ok = "set -euo pipefail\n          got=$(sha256sum signer-bin/sign-manifest)\n          got=${got%% *}";
+    assert!(v(&job("", ok)).is_empty(), "{:?}", v(&job("", ok)));
+    for run in [
+        "v=RELEASE_SIGNING_KEY_HEX; echo \"${!v:0:32}\"",
+        "set",
+        "set -x",
+        "set | head -c 40",
+        "cut -c1-32 /proc/self/environ",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
+    // The presence-flag exemption is the exact comparison only.
+    let sneaky = "          K: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' && secrets.RELEASE_SIGNING_KEY_HEX || '' }}\n";
+    assert!(
+        !v(&job(sneaky, "echo \"${K:0:32}\"")).is_empty(),
+        "a key smuggled past the flag exemption"
+    );
+    let flag = "          HAS: ${{ secrets.RELEASE_SIGNING_KEY_HEX != '' }}\n";
+    assert!(v(&job(flag, "echo \"has=$HAS\" >> \"$GITHUB_OUTPUT\"")).is_empty());
+    // YAML anchors and merge keys.
+    for env in [
+        "          <<: *e\n",
+        "          X: &e y\n",
+        "          Y: *e\n",
+    ] {
+        assert!(
+            !v(&job(env, ok)).is_empty(),
+            "must catch YAML alias/anchor: {env}"
+        );
+    }
+    // The release environment, however spelled, belongs to release.yml.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    for l in [
+        "    environment: Release\n",
+        "    environment: ${{ 'release' }}\n",
+        "    environment:\n      url: https://x.invalid\n      name: RELEASE\n",
+    ] {
+        assert!(!other(l).is_empty(), "must catch: {l}");
+    }
+    assert!(other("    environment: staging\n").is_empty());
+    // Fourth round: substitution hidden in an expansion, inline
+    // assignments to banned names, and chmod of other files.
+    for run in [
+        "x=${x:-$(head -c 40 /proc/self/environ)}",
+        "x=${x:-<(id)}",
+        "PATH=manifest:$PATH",
+        "LD_LIBRARY_PATH=manifest",
+        "IFS=x",
+        "chmod +x manifest/sha256sum",
+        "chmod 755 signer-bin/sign-manifest",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
+    assert!(v(&job("", "chmod +x signer-bin/sign-manifest")).is_empty());
+    // Every keyword / grouping form reaches the same checks.
+    for run in [
+        "if false; then true; else chmod +x manifest/sha256sum; fi",
+        "if false; then true; elif chmod +x manifest/x; then true; fi",
+        "if false; then true; else PATH=manifest:$PATH; fi",
+        "{ chmod +x manifest/x; }",
+        "{ PATH=manifest:$PATH; }",
+        "! chmod +x manifest/x",
+        "( set )",
+    ] {
+        assert!(!v(&job("", run)).is_empty(), "must catch: {run}");
+    }
+    // The signer's own arguments are pinned too.
+    let call = signing_key_scope::SIGNER_CALL;
+    assert!(v(&job("", call)).is_empty(), "{:?}", v(&job("", call)));
+    let environ = call.replacen("manifest/release.manifest.toml", "/proc/self/environ", 1);
+    assert!(
+        !v(&job("", &environ)).is_empty(),
+        "a different signer input is refused"
+    );
+    for l in [
+        "    environment: { name: release }\n",
+        "    environment: [release]\n",
+    ] {
+        assert!(!other(l).is_empty(), "must catch: {l}");
+    }
+}
+
+/// Fifth review round (reviewer-H @a4cf70ad): a `${{ ... }}` expression in
+/// run text is pasted into the script by the runner before the shell
+/// starts, so the key value would sit in the script outside the
+/// `[ -z "$NAME" ]` rule. Secrets reach a step only through its env
+/// mapping, and a signing job's run text holds no expression at all.
+#[test]
+fn signing_job_allowlist_refuses_expressions_in_run_text() {
+    let head = "name: x\non: push\n";
+    let job = |run: &str| {
+        format!(
+            "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n        run: |\n          {run}\n"
+        )
+    };
+    let v = |s: &str| signing_key_scope::violations(s);
+    for run in [
+        "echo \"k=${{ secrets.RELEASE_SIGNING_KEY_HEX }}\" >> \"$GITHUB_OUTPUT\"",
+        "echo ${{ secrets.RELEASE_SIGNING_KEY_HEX }}",
+        "echo k=${{ env.RELEASE_SIGNING_KEY_HEX }} >> \"$GITHUB_OUTPUT\"",
+        "echo \"${{ secrets.OTHER_KEY }}\"",
+        "echo \"${{secrets.release_signing_key_hex}}\"",
+        "echo \"${{ github.event.inputs.tag }}\"",
+    ] {
+        assert!(!v(&job(run)).is_empty(), "must catch: {run}");
+    }
+    // Inline run text is run text too.
+    let inline = format!(
+        "{head}jobs:\n  sign:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      - name: sign\n        env:\n          RELEASE_SIGNING_KEY_HEX: ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n        run: echo ${{{{ secrets.RELEASE_SIGNING_KEY_HEX }}}}\n"
+    );
+    assert!(!v(&inline).is_empty(), "must catch an inline run");
+    // The allowed shape (expressions only in env) stays green.
+    let ok = "set -euo pipefail\n          got=$(sha256sum signer-bin/sign-manifest)\n          got=${got%% *}";
+    assert!(v(&job(ok)).is_empty(), "{:?}", v(&job(ok)));
+
+    // Any job: a secret in run text, even a non-signing one, is refused;
+    // the same secret through the step's env mapping is fine, and a
+    // non-secret expression in a build job's run text is fine.
+    let build = |env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: build\n{env}        run: |\n          {run}\n"
+        )
+    };
+    let deploy_env = "        env:\n          CHAIN_DEPLOY_KEY: ${{ secrets.CHAIN_DEPLOY_KEY }}\n";
+    assert!(v(&build(deploy_env, "echo \"$CHAIN_DEPLOY_KEY\" > key")).is_empty());
+    assert!(v(&build("", "echo \"m-${{ matrix.machine }}\"")).is_empty());
+    for run in [
+        "echo \"${{ secrets.CHAIN_DEPLOY_KEY }}\" > key",
+        "echo \"${{ secrets.RELEASE_SIGNING_KEY_HEX }}\"",
+        "echo \"${{ secrets['CHAIN_DEPLOY_KEY'] }}\"",
+    ] {
+        assert!(!v(&build("", run)).is_empty(), "must catch: {run}");
+    }
+
+    // Other workflows: secrets only through an env mapping as well.
+    let other = |l: &str| signing_key_scope::other_workflow_secret_problems("x.yml", l);
+    let wf = |env: &str, run: &str| {
+        format!(
+            "{head}jobs:\n  grade:\n    runs-on: ubuntu-latest\n    steps:\n      - name: grade\n{env}        run: |\n          {run}\n"
+        )
+    };
+    let key_env = "        env:\n          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    assert!(other(&wf(key_env, "python3 grade.py")).is_empty());
+    assert!(
+        !other(&wf(
+            "",
+            "curl -H \"x-api-key: ${{ secrets.ANTHROPIC_API_KEY }}\" x.invalid"
+        ))
+        .is_empty(),
+        "must catch a secret in another workflow's run text"
+    );
 }
 
 /// Every action the release workflow uses is pinned by a full commit

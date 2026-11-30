@@ -516,7 +516,8 @@ jobs:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
           set -euo pipefail
-          got=$(sha256sum signer-bin/sign-manifest | awk '{print $1}')
+          got=$(sha256sum signer-bin/sign-manifest)
+          got=${got%% *}
           if [ -z "$EXPECTED_SIGNER_SHA256" ] || [ "$got" != "$EXPECTED_SIGNER_SHA256" ]; then
             echo "::error ::release signer hash mismatch (expected $EXPECTED_SIGNER_SHA256, got $got)"
             exit 1
