@@ -51,7 +51,7 @@ jobs:
           # key when intentionally upgrading the tools binary.
           key: tla2tools-${{ env.TLA_TOOLS_TAG }}-${{ env.TLA_TOOLS_SHA256 }}
 
-      - name: Download + checksum-verify tla2tools.jar
+      - name: Download tla2tools.jar
         if: steps.cache-tla.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -62,9 +62,15 @@ jobs:
           # Sanity: valid JAR > 1 MB (catches truncated downloads).
           test "$(stat -c%s ~/.local/share/tla2tools.jar)" -gt 1000000
           file ~/.local/share/tla2tools.jar | grep -qE "(Java archive|Zip archive)"
-          # Integrity: the fetched bytes MUST equal the pinned digest.
-          # A mismatch fails the job — a changed or compromised jar can
-          # no longer silently redefine what the specs verify against.
+
+      # Integrity, unconditional: a restored cache entry is verified too,
+      # so the jar java runs always equals the pinned digest, whichever
+      # path put it there. A mismatch fails the job before TLC runs, so a
+      # changed or compromised jar cannot redefine what the specs verify
+      # against.
+      - name: Checksum-verify tla2tools.jar
+        run: |
+          set -euo pipefail
           echo "${TLA_TOOLS_SHA256}  ${HOME}/.local/share/tla2tools.jar" | sha256sum -c -
 
       - name: Verify every spec under .agentile/formal/specs/
