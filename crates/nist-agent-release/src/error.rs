@@ -55,6 +55,30 @@ pub enum ReleaseError {
         observed_hex: String,
     },
 
+    /// The manifest lists the same artifact path more than once, so a
+    /// hash bound to that path would not pin the entry a verifier reads.
+    #[error("artifact listed more than once in the manifest: {path}")]
+    DuplicateArtifact { path: String },
+
+    /// The entry bound to the gate hash is not the manifest's only
+    /// `kind = "daemon"` entry, so `doctor` would check a different file.
+    #[error("daemon entry mismatch: {reason}")]
+    DaemonEntryMismatch { reason: String },
+
+    /// The manifest carries an artifact kind the release does not
+    /// produce (e.g. a model entry the CLI would trust for SI-7).
+    #[error("unexpected {kind} entry in the manifest: {path}")]
+    UnexpectedArtifactKind { kind: String, path: String },
+
+    /// The manifest's `version` or `git_rev` differs from the release
+    /// being signed.
+    #[error("manifest {field} is {found:?}, expected {expected:?}")]
+    ManifestFieldMismatch {
+        field: &'static str,
+        found: String,
+        expected: String,
+    },
+
     /// An egress activation directive arrived but its
     /// SecurityOfficer signature did not verify. The harness
     /// keeps egress disabled and surfaces this error.

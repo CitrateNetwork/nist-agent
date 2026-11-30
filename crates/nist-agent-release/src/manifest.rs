@@ -172,6 +172,110 @@ impl ReleaseManifest {
         Ok(s.into_bytes())
     }
 
+    /// Require that the manifest lists `path` exactly once and that its
+    /// sha256 equals `expected_hex` (64 hex chars, `0x` prefix and case
+    /// ignored). The release signer calls this with the
+    /// reproducibility-gate hash before signing, so a manifest written by
+    /// a compromised build step cannot attest to a different binary.
+    pub fn require_artifact_sha256(
+        &self,
+        path: &str,
+        expected_hex: &str,
+    ) -> Result<(), ReleaseError> {
+        let field = format!("expected sha256 for {path}");
+        let trimmed = expected_hex.strip_prefix("0x").unwrap_or(expected_hex);
+        let expected = hex::decode(trimmed).map_err(|e| ReleaseError::HexDecode {
+            field: field.clone(),
+            reason: e.to_string(),
+        })?;
+        if expected.len() != 32 {
+            return Err(ReleaseError::HexDecode {
+                field,
+                reason: format!("expected 32 bytes, got {}", expected.len()),
+            });
+        }
+        let mut entries = self.artifacts.iter().filter(|a| a.path == path);
+        let entry = entries
+            .next()
+            .ok_or_else(|| ReleaseError::ArtifactMissing {
+                path: path.to_string(),
+            })?;
+        if entries.next().is_some() {
+            return Err(ReleaseError::DuplicateArtifact {
+                path: path.to_string(),
+            });
+        }
+        let recorded = entry.sha256_bytes()?;
+        if recorded[..] != expected[..] {
+            return Err(ReleaseError::ArtifactHashMismatch {
+                path: path.to_string(),
+                manifest_hex: hex::encode(recorded),
+                observed_hex: hex::encode(&expected),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Self::require_artifact_sha256`], and the entry is the manifest's
+    /// only `kind = "daemon"` entry. `doctor` checks the running
+    /// executable against the daemon entry, so binding only path and hash
+    /// would let another entry be "the daemon".
+    pub fn require_daemon_sha256(
+        &self,
+        path: &str,
+        expected_hex: &str,
+    ) -> Result<(), ReleaseError> {
+        self.require_artifact_sha256(path, expected_hex)?;
+        let daemons: Vec<&str> = self
+            .artifacts
+            .iter()
+            .filter(|a| a.kind == ArtifactKind::Daemon)
+            .map(|a| a.path.as_str())
+            .collect();
+        if daemons != [path] {
+            return Err(ReleaseError::DaemonEntryMismatch {
+                reason: format!(
+                    "expected {path} as the only daemon entry, manifest lists {daemons:?}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse any entry whose kind is in `kinds`. The release signer
+    /// passes the kinds a release does not produce, so a build-written
+    /// manifest cannot add, say, a model entry the CLI trusts for SI-7.
+    pub fn refuse_kinds(&self, kinds: &[ArtifactKind]) -> Result<(), ReleaseError> {
+        match self.artifacts.iter().find(|a| kinds.contains(&a.kind)) {
+            Some(a) => Err(ReleaseError::UnexpectedArtifactKind {
+                kind: format!("{:?}", a.kind),
+                path: a.path.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Require `version` and `git_rev` to equal the release being signed.
+    pub fn require_release_identity(
+        &self,
+        version: &str,
+        git_rev: &str,
+    ) -> Result<(), ReleaseError> {
+        for (field, found, expected) in [
+            ("version", &self.version, version),
+            ("git_rev", &self.git_rev, git_rev),
+        ] {
+            if found != expected || expected.is_empty() {
+                return Err(ReleaseError::ManifestFieldMismatch {
+                    field,
+                    found: found.clone(),
+                    expected: expected.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Find the `kind = "model"` entry, if any. The harness uses
     /// this to drive the SI-7 hash check before loading the GGUF.
     pub fn model_entry(&self) -> Option<&ArtifactEntry> {
@@ -219,6 +323,163 @@ mod tests {
                 public_key_hex: "00".repeat(32),
                 signature_hex: SignatureEnvelope::PRE_SIGNATURE_SIGNATURE_HEX.to_string(),
             },
+        }
+    }
+
+    // The release signer refuses a manifest whose binary hash is not the
+    // reproducibility-gate hash (the build job that writes the manifest
+    // runs workspace code, so the manifest is not trusted input).
+    #[test]
+    fn require_artifact_sha256_accepts_the_gate_hash() {
+        let m = sample();
+        m.require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .expect("matching hash");
+        m.require_artifact_sha256("bin/citrate-agent", &format!("0x{}", "A".repeat(64)))
+            .expect("0x prefix and upper case are the same hash");
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_different_hash() {
+        let err = sample()
+            .require_artifact_sha256("bin/citrate-agent", &"0".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::ArtifactHashMismatch { ref path, .. } if path == "bin/citrate-agent"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_missing_entry() {
+        let mut m = sample();
+        m.artifacts.retain(|a| a.path != "bin/citrate-agent");
+        let err = m
+            .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::ArtifactMissing { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_duplicated_path() {
+        // A second entry for the same path could be the one a verifier
+        // reads; the gate hash must bind the only entry.
+        let mut m = sample();
+        m.artifacts.push(ArtifactEntry {
+            kind: ArtifactKind::Daemon,
+            path: "bin/citrate-agent".into(),
+            sha256: format!("0x{}", "e".repeat(64)),
+        });
+        let err = m
+            .require_artifact_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::DuplicateArtifact { .. }),
+            "{err:?}"
+        );
+    }
+
+    // `doctor` checks the running daemon against the manifest's daemon
+    // entry, so binding the path and hash is not enough: the bound entry
+    // must be THE daemon entry.
+    #[test]
+    fn require_daemon_sha256_accepts_the_only_daemon_entry() {
+        sample()
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .expect("the gated binary is the only daemon entry");
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_the_binary_under_another_kind() {
+        let mut m = sample();
+        m.artifacts[0].kind = ArtifactKind::Other;
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::DaemonEntryMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn require_daemon_sha256_refuses_a_second_daemon_entry() {
+        let mut m = sample();
+        m.artifacts.insert(
+            0,
+            ArtifactEntry {
+                kind: ArtifactKind::Daemon,
+                path: "bin/x".into(),
+                sha256: format!("0x{}", "f".repeat(64)),
+            },
+        );
+        let err = m
+            .require_daemon_sha256("bin/citrate-agent", &"a".repeat(64))
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::DaemonEntryMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    // The CLI trusts the first model entry as SI-7 truth; a release that
+    // ships no model must not carry a signed model / capsule entry.
+    #[test]
+    fn refuse_kinds_rejects_an_unproduced_model_entry() {
+        let m = sample(); // carries Model and ModelLicense entries
+        let err = m
+            .refuse_kinds(&[
+                ArtifactKind::Model,
+                ArtifactKind::ModelLicense,
+                ArtifactKind::Capsule,
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::UnexpectedArtifactKind { .. }),
+            "{err:?}"
+        );
+        let mut only_daemon = sample();
+        only_daemon.artifacts.truncate(1);
+        only_daemon
+            .refuse_kinds(&[
+                ArtifactKind::Model,
+                ArtifactKind::ModelLicense,
+                ArtifactKind::Capsule,
+            ])
+            .expect("a daemon-only manifest has none of them");
+    }
+
+    #[test]
+    fn require_release_identity_binds_version_and_git_rev() {
+        let m = sample();
+        m.require_release_identity("0.1.0", "deadbeef")
+            .expect("match");
+        for (v, r) in [
+            ("0.0.9", "deadbeef"),
+            ("0.1.0", "cafebabe"),
+            ("", ""),
+            ("0.1.0", ""),
+        ] {
+            let err = m.require_release_identity(v, r).unwrap_err();
+            assert!(
+                matches!(err, ReleaseError::ManifestFieldMismatch { .. }),
+                "{v} {r}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn require_artifact_sha256_refuses_a_malformed_expected_hash() {
+        for bad in ["", "zz", &"a".repeat(63)] {
+            let err = sample()
+                .require_artifact_sha256("bin/citrate-agent", bad)
+                .unwrap_err();
+            assert!(
+                matches!(err, ReleaseError::HexDecode { .. }),
+                "{bad:?}: {err:?}"
+            );
         }
     }
 

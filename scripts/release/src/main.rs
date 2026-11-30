@@ -16,7 +16,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use ed25519_dalek::{Signer, SigningKey};
-use nist_agent_release::{ReleaseManifest, SignatureEnvelope};
+use nist_agent_release::{ArtifactKind, ReleaseManifest, SignatureEnvelope};
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,9 +32,26 @@ struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
 
+    /// `<path>=<sha256>` of the daemon binary: the manifest must list
+    /// that path exactly once, with that hash, as its only
+    /// `kind = "daemon"` entry. The release workflow passes the
+    /// reproducibility-gate hash of `bin/citrate-agent`, so a manifest
+    /// written by a compromised build step cannot attest to a different
+    /// binary.
+    #[arg(long = "expect-daemon", value_name = "PATH=SHA256", required = true)]
+    expect_daemon: String,
+
+    /// The release version the manifest must carry (the tag).
+    #[arg(long = "expect-version", required = true)]
+    expect_version: String,
+
+    /// The git commit the manifest must carry.
+    #[arg(long = "expect-git-rev", required = true)]
+    expect_git_rev: String,
+
     /// Hex-encoded Ed25519 secret key (32 bytes, 64 hex chars).
     /// Defaults to env var RELEASE_SIGNING_KEY_HEX.
-    #[arg(long, env = "RELEASE_SIGNING_KEY_HEX")]
+    #[arg(long, env = "RELEASE_SIGNING_KEY_HEX", hide_env_values = true)]
     key_hex: Option<String>,
 }
 
@@ -47,6 +64,24 @@ fn main() -> Result<()> {
         .with_context(|| format!("read input {}", args.input.display()))?;
     let mut manifest = ReleaseManifest::from_toml(&toml_in)
         .with_context(|| format!("parse input {}", args.input.display()))?;
+
+    // Refuse before touching the key or writing anything.
+    let spec = &args.expect_daemon;
+    let (path, sha) = spec
+        .split_once('=')
+        .filter(|(p, s)| !p.is_empty() && !s.is_empty())
+        .with_context(|| format!("--expect-daemon {spec:?}: want PATH=SHA256"))?;
+    manifest
+        .require_daemon_sha256(path, sha)
+        .with_context(|| format!("refusing to sign: --expect-daemon {path}"))?;
+    manifest
+        .require_release_identity(&args.expect_version, &args.expect_git_rev)
+        .context("refusing to sign: release identity")?;
+    // The release bundle ships no model, model license or capsule; an
+    // entry of those kinds did not come from the staging layout.
+    manifest
+        .refuse_kinds(&[ArtifactKind::Model, ArtifactKind::ModelLicense, ArtifactKind::Capsule])
+        .context("refusing to sign: unexpected artifact kind")?;
 
     let out_path = args.out.unwrap_or_else(|| args.input.clone());
 
