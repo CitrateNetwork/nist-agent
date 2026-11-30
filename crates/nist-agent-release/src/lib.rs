@@ -35,4 +35,7 @@ pub use error::ReleaseError;
 pub use install::{InstallVerdict, Installer};
 pub use manifest::{ArtifactEntry, ArtifactKind, ReleaseManifest, SignatureEnvelope};
 pub use model::ModelIntegrity;
-pub use signature::{ReleaseSigner, ReleaseVerifier};
+pub use signature::{
+    release_key_id, ReleaseSigner, ReleaseVerifier, MAX_TRUSTED_RELEASE_KEYS,
+    RELEASE_SIGNATURE_ALGORITHM,
+};
