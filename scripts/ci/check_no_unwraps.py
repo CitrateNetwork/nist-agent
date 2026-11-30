@@ -35,6 +35,7 @@ this script for projects that want AST-grade enforcement.
 """
 from __future__ import annotations
 
+import functools
 import glob
 import os
 import re
@@ -729,6 +730,84 @@ def workspace_members() -> tuple[list[Path], list[str]]:
     return out, problems
 
 
+DEP_TABLES = ("dependencies", "build-dependencies")
+
+
+def _dep_paths(data: dict, is_root: bool = False) -> list[str]:
+    """`path` values of the production dependency tables of a parsed
+    Cargo.toml: [dependencies], [build-dependencies], their
+    [target.<cfg>.*] forms and [workspace.dependencies], plus, for the
+    root manifest (the only one cargo honours them in), [patch.<source>]
+    and [replace]. Dev-dependencies only build tests, so they are not
+    production code."""
+    tables: list = [data.get(t) for t in DEP_TABLES]
+    if is_root:
+        patch = data.get("patch")
+        if isinstance(patch, dict):
+            tables += list(patch.values())
+        tables.append(data.get("replace"))
+    target = data.get("target")
+    if isinstance(target, dict):
+        for spec in target.values():
+            if isinstance(spec, dict):
+                tables += [spec.get(t) for t in DEP_TABLES]
+    ws = data.get("workspace")
+    if isinstance(ws, dict):
+        tables.append(ws.get("dependencies"))
+    out = []
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for dep in table.values():
+            if isinstance(dep, dict) and isinstance(dep.get("path"), str):
+                out.append(dep["path"])
+    return out
+
+
+def path_dependencies(seeds: list[Path]) -> tuple[list[Path], list[str]]:
+    """Crate directories reached through `path` dependencies from the
+    manifests in `seeds`, transitively. cargo builds them (and makes one
+    inside the workspace a member) wherever they live. A dependency that
+    is missing, has no Cargo.toml, is a symlink or lies outside the
+    checkout is a problem: the gate fails closed on it."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        return [], ["path dependencies unreadable (no tomllib); fails closed"]
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    seen: set[Path] = set()
+    found: list[Path] = []
+    problems: list[str] = []
+    queue = [Path(os.path.abspath(m)) for m in seeds]
+    while queue:
+        manifest = queue.pop(0)
+        if manifest in seen:
+            continue
+        seen.add(manifest)
+        if _symlink_component(manifest) or not manifest.is_file():
+            continue  # reported where the manifest itself is walked
+        try:
+            data = tomllib.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+        except tomllib.TOMLDecodeError:
+            continue  # cargo_target_roots falls back for unparseable manifests
+        rel_manifest = os.path.relpath(manifest, root)
+        for value in _dep_paths(data, is_root=manifest == root / "Cargo.toml"):
+            raw = manifest.parent / value
+            dep = Path(os.path.abspath(raw))
+            where = f"{rel_manifest}: path dependency {value!r}"
+            if os.path.realpath(raw) != os.path.realpath(dep):
+                problems.append(f"{where} resolves through a symlink before `..`; fails closed")
+            elif _symlink_component(dep):
+                problems.append(f"{where} is a symlink or outside the checkout; fails closed")
+            elif not (dep / "Cargo.toml").is_file():
+                problems.append(f"{where} has no Cargo.toml; fails closed")
+            else:
+                if dep not in found:
+                    found.append(dep)
+                queue.append(dep / "Cargo.toml")
+    return found, problems
+
+
 def cargo_target_roots() -> tuple[set[Path], list[Path]]:
     """Source files named by `path` in the [lib] and [[bin]] targets of
     the workspace's Cargo.toml files (crate roots that may sit outside
@@ -762,6 +841,9 @@ def cargo_target_roots() -> tuple[set[Path], list[Path]]:
         build = toml.parent / "build.rs"
         if build.is_file():
             roots.add(Path(os.path.abspath(build)))
+    for crate_dir in forced_crate_dirs():
+        if not _symlink_component(crate_dir):
+            roots.update(default_targets(crate_dir))
     return roots, rejected
 
 
@@ -789,6 +871,7 @@ def check_rust(files: list[Path]) -> list[tuple[Path, int, str]]:
     """
     roots, rejected_manifests = cargo_target_roots()
     _members, member_problems = workspace_members()
+    member_problems = member_problems + scan_roots_problems()
     root_dirs = {r: {r.parent} for r in roots}  # crate roots are mod-rs
     initial = [Path(os.path.abspath(f)) for f in files]
     if FULL_SCAN:
@@ -962,15 +1045,91 @@ def collect_rust_files(explicit_files: list[str]) -> list[Path]:
     return sorted(set(out))
 
 
-def scan_roots() -> list[Path]:
-    """Directories a full scan walks: the scan folders plus every
-    workspace member that does not already sit inside one of them."""
+def _manifests_under(dirs: list[Path]) -> list[Path]:
+    out = []
+    for d in dirs:
+        if d.is_dir() and not _symlink_component(d):
+            for dirpath, dirnames, filenames in os.walk(d, followlinks=False):
+                dirnames[:] = [n for n in dirnames if n != "target"]
+                if "Cargo.toml" in filenames:
+                    out.append(Path(dirpath) / "Cargo.toml")
+    return out
+
+
+def _cargo_config_problems(dirs: list[Path]) -> list[str]:
+    """cargo also reads [patch] and `paths` overrides from .cargo/config
+    files, which can pull in crates the gate does not follow: fail closed
+    on either (and on a config that does not parse)."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        return []
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    problems = []
+    seen: set[Path] = set()
+    for d in [root] + dirs:
+        for name in ("config", "config.toml"):
+            cfg = Path(os.path.abspath(d / ".cargo" / name))
+            if cfg in seen or not (cfg.is_file() or cfg.is_symlink()):
+                continue
+            seen.add(cfg)
+            rel = os.path.relpath(cfg, root)
+            if _symlink_component(cfg):
+                problems.append(f"{rel} is a symlink or outside the checkout; fails closed")
+                continue
+            try:
+                data = tomllib.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+            except tomllib.TOMLDecodeError:
+                problems.append(f"{rel} does not parse; cannot rule out path overrides; fails closed")
+                continue
+            for key in ("patch", "paths"):
+                if key in data:
+                    problems.append(f"{rel} sets `{key}` (a crate source override); fails closed")
+    return problems
+
+
+def default_targets(crate_dir: Path) -> list[Path]:
+    """cargo's default target files of a crate directory."""
+    out = [crate_dir / "src" / "lib.rs", crate_dir / "src" / "main.rs", crate_dir / "build.rs"]
+    bins = crate_dir / "src" / "bin"
+    if bins.is_dir() and not bins.is_symlink():
+        out += sorted(bins.glob("*.rs"))
+    return [Path(os.path.abspath(p)) for p in out if p.is_file()]
+
+
+@functools.cache
+def _crate_dirs() -> tuple[list[Path], list[str]]:
+    """Scan folders, workspace members and path dependencies, with the
+    problems that make any of them unknowable."""
     root = Path(os.path.abspath(PROJECT_ROOT))
     folders = [root / d for d in RUST_PROD_DIRS]
-    members, _problems = workspace_members()
+    members, _member_problems = workspace_members()
+    seeds = [root / "Cargo.toml"] + _manifests_under(folders + members)
+    deps, dep_problems = path_dependencies(seeds)
+    return folders + members + deps, dep_problems + _cargo_config_problems(members + deps)
+
+
+def forced_crate_dirs() -> list[Path]:
+    """Workspace members and path dependencies: their default targets
+    are crate roots even under a folder the exclusions skip (tests/)."""
+    dirs, _ = _crate_dirs()
+    return dirs[len(RUST_PROD_DIRS):]  # _crate_dirs lists the scan folders first
+
+
+def scan_roots_problems() -> list[str]:
+    return _crate_dirs()[1]
+
+
+def scan_roots() -> list[Path]:
+    """Directories a full scan walks: the scan folders plus every
+    workspace member and path dependency that does not already sit
+    inside one of them."""
+    root = Path(os.path.abspath(PROJECT_ROOT))
+    folders = [root / d for d in RUST_PROD_DIRS]
+    dirs, _problems = _crate_dirs()
     extra = [
         m
-        for m in members
+        for m in dirs[len(folders):]
         if not any(m == f or f in m.parents for f in folders)
     ]
     return folders + sorted(set(extra))
