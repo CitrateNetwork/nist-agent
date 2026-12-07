@@ -39,7 +39,7 @@ rust-version = "1.78"
 #
 # When the federation bumps this rev (via pin-bump.sh), this line
 # is the single edit point.
-citrate-agent-core = { version = "0.4", git = "https://github.com/CitrateNetwork/citrate-agent-runtime", rev = "aa12b10ee9965619818268dcd6d8651b37dbf19a" }
+citrate-agent-core = { version = "0.4", git = "https://github.com/CitrateNetwork/citrate-agent-runtime", rev = "4e0f6f9165c79aa1feb782506b5348083ff53a9e" }
 
 # Chain primitives from citrate-chain. Rev MUST match the federation
 # manifest's [repos.citrate-chain].rev (currently
