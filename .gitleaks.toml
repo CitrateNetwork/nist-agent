@@ -1,0 +1,9 @@
+# gitleaks config for the merge-gate secret-scan (merge-gate.yml picks this file up).
+# The default rules apply. Exceptions must be provably not credentials.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Cargo.lock (root and scripts/release): the generic-api-key rule reads the crates.io package names libcrux-sha3 and libcrux-secrets (public Cryspen crates, via citrate-agent-core -> citrate-pqc), optionally with their version as a lockfile dependency reference ('libcrux-secrets 0.0.8'), as a secret. Applies only to the generic-api-key rule and only to a secret that is exactly one of those names with an optional version; every other value and rule is still checked. Same exception as citrate-core and citrate-studio."
+targetRules = ["generic-api-key"]
+regexes = ['''^libcrux-(sha3|secrets)( [0-9]+\.[0-9]+\.[0-9]+)?$''']
